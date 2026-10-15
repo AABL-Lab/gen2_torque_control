@@ -1,0 +1,351 @@
+"""
+kinova_sdk.py
+─────────────
+Thin ctypes wrapper around Kinova's Gen2 (JACO2/MICO2) USB SDK -- the same
+prebuilt USBCommandLayerUbuntu.so / USBCommLayerUbuntu.so that kinova-ros's
+ROS 1 kinova_driver dlopen()s (see kinova_driver/src/kinova_api.cpp). No
+rclpy here, so this can be unit-tested and faked without a ROS graph.
+
+Struct layouts mirror kinova_driver/include/kinova/KinovaTypes.h and
+Kinova.API.USBCommLayerUbuntu.h. All exported functions are extern "C";
+C++ reference parameters (Foo&) are pointers in the ABI, so they're passed
+with ctypes.byref().
+
+Units are the SDK's own: degrees, degrees/s, N*m. Unit conversion to
+URDF radians is the node's job, not this module's.
+
+Not thread-safe: the SDK holds one global USB session. Callers must
+serialise every call (the node does this with its _sdk_lock).
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+from typing import Optional, Sequence
+
+NO_ERROR_KINOVA = 1
+# Returned by some setters on a benign "normal NACK" (see
+# kinova_comm.cpp's setRobotCOMParam); not treated as an error there.
+JACO_NACK_NORMAL = 2005
+
+COMMAND_SIZE = 70
+MAX_ACTUATORS = 7
+GRAVITY_PARAM_SIZE = 42
+GRAVITY_PAYLOAD_SIZE = 4
+SERIAL_LENGTH = 20
+MAX_KINOVA_DEVICE = 20
+
+# GENERALCONTROL_TYPE
+POSITION = 0
+TORQUE = 1
+
+# TORQUECONTROL_TYPE
+DIRECTTORQUE = 0
+IMPEDANCEANGULAR = 1
+IMPEDANCECARTESIAN = 2
+
+# GRAVITY_TYPE
+MANUAL_INPUT = 0
+OPTIMAL = 1
+
+# POSITION_TYPE
+ANGULAR_POSITION = 2
+
+# HAND_MODE
+HAND_NOMOVEMENT = 0
+
+# Actuator bus addresses, joint_1..joint_7, used by SetTorqueZero (see
+# kinova_comm.cpp's setZeroTorque). Joint 7 is 25, not 22.
+ACTUATOR_ADDRESSES = (16, 17, 18, 19, 20, 21, 25)
+
+USB_COMMAND_LIBRARY = "USBCommandLayerUbuntu.so"
+USB_COMM_LIBRARY = "USBCommLayerUbuntu.so"
+
+
+class AngularInfo(ctypes.Structure):
+    _fields_ = [(f"Actuator{i}", ctypes.c_float) for i in range(1, 8)]
+
+    def to_list(self) -> list[float]:
+        return [getattr(self, f"Actuator{i}") for i in range(1, 8)]
+
+    @classmethod
+    def from_list(cls, values: Sequence[float]) -> "AngularInfo":
+        info = cls()
+        for i, v in enumerate(values):
+            setattr(info, f"Actuator{i + 1}", float(v))
+        return info
+
+
+class CartesianInfo(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_float) for n in ("X", "Y", "Z", "ThetaX", "ThetaY", "ThetaZ")]
+
+
+class FingersPosition(ctypes.Structure):
+    _fields_ = [(f"Finger{i}", ctypes.c_float) for i in range(1, 4)]
+
+
+class AngularPosition(ctypes.Structure):
+    _fields_ = [("Actuators", AngularInfo), ("Fingers", FingersPosition)]
+
+
+class Limitation(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_float) for n in (
+        "speedParameter1", "speedParameter2", "speedParameter3",
+        "forceParameter1", "forceParameter2", "forceParameter3",
+        "accelerationParameter1", "accelerationParameter2", "accelerationParameter3",
+    )]
+
+
+class UserPosition(ctypes.Structure):
+    _fields_ = [
+        ("Type", ctypes.c_int),              # POSITION_TYPE
+        ("Delay", ctypes.c_float),
+        ("CartesianPosition", CartesianInfo),
+        ("Actuators", AngularInfo),
+        ("HandMode", ctypes.c_int),          # HAND_MODE
+        ("Fingers", FingersPosition),
+    ]
+
+
+class TrajectoryPoint(ctypes.Structure):
+    _fields_ = [
+        ("Position", UserPosition),
+        ("LimitationsActive", ctypes.c_int),
+        ("SynchroType", ctypes.c_int),
+        ("Limitations", Limitation),
+    ]
+
+
+class TrajectoryFIFO(ctypes.Structure):
+    _fields_ = [
+        ("TrajectoryCount", ctypes.c_uint),
+        ("UsedPercentage", ctypes.c_float),
+        ("MaxSize", ctypes.c_uint),
+    ]
+
+
+class KinovaDevice(ctypes.Structure):
+    _fields_ = [
+        ("SerialNumber", ctypes.c_char * SERIAL_LENGTH),
+        ("Model", ctypes.c_char * SERIAL_LENGTH),
+        ("VersionMajor", ctypes.c_int),
+        ("VersionMinor", ctypes.c_int),
+        ("VersionRelease", ctypes.c_int),
+        ("DeviceType", ctypes.c_int),
+        ("DeviceID", ctypes.c_int),
+    ]
+
+    @property
+    def serial(self) -> str:
+        return self.SerialNumber.decode(errors="replace").strip("\x00 ")
+
+
+CommandArray = ctypes.c_float * COMMAND_SIZE
+GravityParamArray = ctypes.c_float * GRAVITY_PARAM_SIZE
+PayloadArray = ctypes.c_float * GRAVITY_PAYLOAD_SIZE
+DeviceArray = KinovaDevice * MAX_KINOVA_DEVICE
+
+_P = ctypes.POINTER
+_I = ctypes.c_int
+
+# name -> argtypes. Every function returns int (an error code, except
+# GetDevices which returns the device count).
+_SIGNATURES: dict[str, list] = {
+    "InitAPI": [],
+    "CloseAPI": [],
+    "RefresDevicesList": [],  # sic -- the SDK's own spelling
+    "GetDevices": [DeviceArray, _P(_I)],
+    "SetActiveDevice": [KinovaDevice],
+    "StartControlAPI": [],
+    "StopControlAPI": [],
+    "SetAngularControl": [],
+    "SwitchTrajectoryTorque": [_I],
+    "GetTrajectoryTorqueMode": [_P(_I)],
+    "SetTorqueControlType": [_I],
+    "SendAngularTorqueCommand": [CommandArray],
+    "SetTorqueSafetyFactor": [ctypes.c_float],
+    "SetTorqueInactivityType": [_I],
+    "SetTorqueZero": [_I],
+    "SetGravityType": [_I],
+    "SetGravityPayload": [PayloadArray],
+    "SetGravityOptimalZParam": [GravityParamArray],
+    "SetGravityManualInputParam": [GravityParamArray],
+    "GetAngularTorqueGravityEstimation": [CommandArray],
+    "GetAngularPosition": [_P(AngularPosition)],
+    "GetAngularVelocity": [_P(AngularPosition)],
+    "GetAngularForce": [_P(AngularPosition)],
+    "GetAngularForceGravityFree": [_P(AngularPosition)],
+    "SendAdvanceTrajectory": [TrajectoryPoint],
+    "EraseAllTrajectories": [],
+    "GetGlobalTrajectoryInfo": [_P(TrajectoryFIFO)],
+}
+
+
+class KinovaSdkError(RuntimeError):
+    """An SDK call returned something other than NO_ERROR_KINOVA."""
+
+    def __init__(self, func: str, code: int) -> None:
+        super().__init__(f"{func} returned error code {code}")
+        self.func = func
+        self.code = code
+
+
+def default_lib_dir() -> str:
+    return os.path.expanduser(
+        "~/sandbox/src/kinova-ros/kinova_driver/lib/x86_64-linux-gnu")
+
+
+def _float_array(array_type, values: Sequence[float]):
+    arr = array_type()
+    if len(values) > len(arr):
+        raise ValueError(f"{len(values)} values don't fit in a {len(arr)}-float array")
+    for i, v in enumerate(values):
+        arr[i] = float(v)
+    return arr
+
+
+class KinovaSdk:
+    """Loads the Gen2 USB SDK and exposes the subset springcontroller needs."""
+
+    def __init__(self, lib_dir: Optional[str] = None) -> None:
+        lib_dir = lib_dir or default_lib_dir()
+        # The comm layer must be loaded first and RTLD_GLOBAL: the command
+        # layer dlopen()s it internally by bare file name, same as
+        # kinova_api.cpp's loadLibraries() order.
+        mode = ctypes.RTLD_GLOBAL
+        self._comm = ctypes.CDLL(os.path.join(lib_dir, USB_COMM_LIBRARY), mode=mode)
+        self._lib = ctypes.CDLL(os.path.join(lib_dir, USB_COMMAND_LIBRARY), mode=mode)
+        self._fn = {}
+        for name, argtypes in _SIGNATURES.items():
+            fn = getattr(self._lib, name)
+            fn.argtypes = argtypes
+            fn.restype = ctypes.c_int
+            self._fn[name] = fn
+
+    def _call(self, name: str, *args, ok_codes: tuple[int, ...] = (NO_ERROR_KINOVA,)) -> int:
+        code = self._fn[name](*args)
+        if code not in ok_codes:
+            raise KinovaSdkError(name, code)
+        return code
+
+    # ── Session ───────────────────────────────────────────────────────────────
+
+    def init_api(self) -> None:
+        self._call("InitAPI")
+
+    def close_api(self) -> None:
+        self._call("CloseAPI")
+
+    def get_devices(self) -> list[KinovaDevice]:
+        self._call("RefresDevicesList")
+        devices = DeviceArray()
+        result = ctypes.c_int(0)
+        count = self._fn["GetDevices"](devices, ctypes.byref(result))
+        if result.value != NO_ERROR_KINOVA:
+            raise KinovaSdkError("GetDevices", result.value)
+        return [devices[i] for i in range(max(0, min(count, MAX_KINOVA_DEVICE)))]
+
+    def set_active_device(self, device: KinovaDevice) -> None:
+        self._call("SetActiveDevice", device)
+
+    def start_control_api(self) -> None:
+        self._call("StartControlAPI")
+
+    def stop_control_api(self) -> None:
+        self._call("StopControlAPI")
+
+    # ── Torque mode ───────────────────────────────────────────────────────────
+
+    def switch_trajectory_torque(self, torque: bool) -> None:
+        self._call("SwitchTrajectoryTorque", TORQUE if torque else POSITION)
+
+    def get_trajectory_torque_mode(self) -> int:
+        """1 while the arm is in torque mode, 0 in position (trajectory) mode."""
+        mode = ctypes.c_int(-1)
+        self._call("GetTrajectoryTorqueMode", ctypes.byref(mode))
+        return mode.value
+
+    def set_torque_control_type(self, control_type: int) -> None:
+        self._call("SetTorqueControlType", control_type)
+
+    def send_angular_torque_command(self, torques_nm: Sequence[float]) -> None:
+        self._call("SendAngularTorqueCommand", _float_array(CommandArray, torques_nm))
+
+    def set_torque_safety_factor(self, factor: float) -> None:
+        self._call("SetTorqueSafetyFactor", float(factor))
+
+    def set_torque_inactivity_type(self, inactivity_type: int) -> None:
+        """0: fall back to position mode, 1: zero torque, on command timeout."""
+        self._call("SetTorqueInactivityType", inactivity_type)
+
+    def set_torque_zero(self, actuator_address: int) -> None:
+        self._call("SetTorqueZero", actuator_address)
+
+    # ── Gravity model ─────────────────────────────────────────────────────────
+
+    def set_gravity_type(self, gravity_type: int) -> None:
+        self._call("SetGravityType", gravity_type)
+
+    def set_gravity_payload(self, payload: Sequence[float]) -> None:
+        """[mass_kg, com_x, com_y, com_z]"""
+        if len(payload) != GRAVITY_PAYLOAD_SIZE:
+            raise ValueError(f"payload must have {GRAVITY_PAYLOAD_SIZE} values")
+        self._call("SetGravityPayload", _float_array(PayloadArray, payload))
+
+    def set_gravity_optimal_z_param(self, params: Sequence[float]) -> None:
+        self._call("SetGravityOptimalZParam", _float_array(GravityParamArray, params),
+                   ok_codes=(NO_ERROR_KINOVA, JACO_NACK_NORMAL))
+
+    def set_gravity_manual_input_param(self, params: Sequence[float]) -> None:
+        self._call("SetGravityManualInputParam", _float_array(GravityParamArray, params),
+                   ok_codes=(NO_ERROR_KINOVA, JACO_NACK_NORMAL))
+
+    def get_angular_torque_gravity_estimation(self) -> list[float]:
+        arr = CommandArray()
+        self._call("GetAngularTorqueGravityEstimation", arr)
+        return list(arr[:MAX_ACTUATORS])
+
+    # ── Feedback (degrees, degrees/s, N*m) ────────────────────────────────────
+
+    def _angular(self, name: str) -> list[float]:
+        pos = AngularPosition()
+        self._call(name, ctypes.byref(pos))
+        return pos.Actuators.to_list()
+
+    def get_angular_position(self) -> list[float]:
+        return self._angular("GetAngularPosition")
+
+    def get_angular_velocity(self) -> list[float]:
+        return self._angular("GetAngularVelocity")
+
+    def get_angular_force(self) -> list[float]:
+        return self._angular("GetAngularForce")
+
+    def get_angular_force_gravity_free(self) -> list[float]:
+        return self._angular("GetAngularForceGravityFree")
+
+    # ── High-level position moves ─────────────────────────────────────────────
+
+    def set_angular_control(self) -> None:
+        self._call("SetAngularControl")
+
+    def send_angular_position(self, target_deg: Sequence[float],
+                              speed_joints_123: float, speed_joints_4567: float) -> None:
+        """Queue one ANGULAR_POSITION point with speed limits [deg/s]."""
+        point = TrajectoryPoint()
+        point.Position.Type = ANGULAR_POSITION
+        point.Position.HandMode = HAND_NOMOVEMENT
+        point.Position.Actuators = AngularInfo.from_list(target_deg)
+        point.LimitationsActive = 1
+        point.Limitations.speedParameter1 = float(speed_joints_123)
+        point.Limitations.speedParameter2 = float(speed_joints_4567)
+        self._call("SendAdvanceTrajectory", point)
+
+    def erase_all_trajectories(self) -> None:
+        self._call("EraseAllTrajectories")
+
+    def get_trajectory_count(self) -> int:
+        fifo = TrajectoryFIFO()
+        self._call("GetGlobalTrajectoryInfo", ctypes.byref(fifo))
+        return fifo.TrajectoryCount

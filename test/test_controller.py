@@ -1,0 +1,205 @@
+"""Gen2Controller state machine / safety tests against a fake SDK (no ROS, no arm)."""
+
+import time
+
+import pytest
+
+from fake_sdk import FakeSdk
+from gen2_torque_control.controller import (
+    ControllerConfig, Gen2Controller, Mode, kinova_velocity_to_deg_s,
+    nearest_equivalent_deg, wrap_deg,
+)
+
+
+class ListLog:
+    def __init__(self):
+        self.lines = []
+
+    def info(self, m): self.lines.append(("info", m))
+    def warn(self, m): self.lines.append(("warn", m))
+    def error(self, m): self.lines.append(("error", m))
+
+
+def make(**cfg):
+    sdk = FakeSdk()
+    status, moves, feedback = [], [], []
+    ctrl = Gen2Controller(
+        sdk_factory=lambda: sdk,
+        config=ControllerConfig(**cfg),
+        log=ListLog(),
+        on_status=status.append,
+        on_move_status=moves.append,
+        on_feedback=feedback.append,
+    )
+    assert ctrl._connect()
+    return ctrl, sdk, status, moves, feedback
+
+
+def test_enable_sequence_order():
+    ctrl, sdk, status, _, _ = make()
+    ok, msg = ctrl.enable()
+    assert ok, msg
+    assert ctrl.enabled and status[-1] is True
+    seq = sdk.calls
+    # configuration before the switch, zero frames before the switch,
+    # firmware-side inactivity fallback to position mode
+    switch = seq.index("switch_trajectory_torque(True)")
+    for name in ("set_torque_control_type", "set_torque_safety_factor",
+                 "set_torque_inactivity_type(0)", "set_gravity_payload"):
+        assert seq.index(name) < switch
+    assert "send_angular_torque_command" in seq[:switch]
+    assert "get_trajectory_torque_mode" in seq[switch:]
+    # default gravity_type="unchanged" never overwrites the robot's stored model
+    assert "set_gravity_type" not in seq
+    assert "set_gravity_optimal_z_param" not in seq
+
+
+def test_enable_fails_if_arm_never_reports_torque_mode():
+    ctrl, sdk, status, _, _ = make()
+    sdk.refuse_torque_mode = True
+    ok, _ = ctrl.enable()
+    assert not ok and not ctrl.enabled
+    assert sdk.calls[-1] == "switch_trajectory_torque(False)"
+    assert status[-1] is False
+
+
+def test_torques_clamped_per_joint():
+    ctrl, sdk, _, _, _ = make()
+    ctrl.enable()
+    ctrl.set_torque_command([100, -100, 1, 2, 30, -30, 5])
+    ctrl.step()
+    assert sdk.last_torque_cmd == [40, -80, 1, 2, 20, -20, 5]
+
+
+def test_no_torque_sent_while_disabled():
+    ctrl, sdk, _, _, feedback = make()
+    ctrl.set_torque_command([1.0] * 7)
+    ctrl.step()
+    assert "send_angular_torque_command" not in sdk.calls
+    assert feedback and feedback[-1].enabled is False
+
+
+def test_watchdog_disables_on_stale_commands():
+    ctrl, sdk, status, _, _ = make(cmd_timeout_sec=0.05)
+    ctrl.enable()
+    ctrl.set_torque_command([0.0] * 7)
+    ctrl.step()
+    assert ctrl.enabled
+    time.sleep(0.08)
+    ctrl.step()
+    assert not ctrl.enabled
+    assert status[-1] is False
+    assert sdk.torque_mode == 0
+
+
+def test_firmware_leaving_torque_mode_is_reported():
+    ctrl, sdk, status, _, _ = make(mode_check_every=1)
+    ctrl.enable()
+    ctrl.set_torque_command([0.0] * 7)
+    sdk.torque_mode = 0  # e.g. the safety-factor velocity threshold tripped
+    ctrl.step()
+    assert not ctrl.enabled
+    assert status[-1] is False
+
+
+def test_sdk_errors_debounced_then_disconnect():
+    ctrl, sdk, status, _, _ = make(sdk_error_disconnect_count=3)
+    ctrl.enable()
+    ctrl.set_torque_command([0.0] * 7)
+    sdk.fail.add("get_angular_position")
+    ctrl.step()
+    ctrl.step()
+    assert ctrl.connected and ctrl.enabled
+    ctrl.set_torque_command([0.0] * 7)
+    ctrl.step()
+    assert not ctrl.connected and not ctrl.enabled
+    assert status[-1] is False
+
+
+def test_single_sdk_error_recovers():
+    ctrl, sdk, _, _, _ = make(sdk_error_disconnect_count=3)
+    sdk.fail.add("get_angular_force")
+    ctrl.step()
+    sdk.fail.clear()
+    ctrl.step()
+    assert ctrl._consecutive_sdk_errors == 0 and ctrl.connected
+
+
+def test_disable_during_enable_wins():
+    ctrl, sdk, _, _, _ = make()
+    original = ctrl._enter_torque_mode
+
+    def enter_then_disable():
+        result = original()
+        ctrl.disable()  # lands while the mode is still ENABLING
+        return result
+    ctrl._enter_torque_mode = enter_then_disable
+    ok, _ = ctrl.enable()
+    assert not ok and not ctrl.enabled
+    assert sdk.torque_mode == 0
+
+
+def test_move_rejected_while_enabled():
+    ctrl, _, _, _, _ = make()
+    ctrl.step()
+    ctrl.enable()
+    ok, _ = ctrl.request_move([3.14] * 7)
+    assert not ok
+
+
+def test_enable_rejected_while_moving():
+    ctrl, _, _, _, _ = make()
+    ctrl.step()
+    ctrl._mode = Mode.MOVING
+    ok, _ = ctrl.enable()
+    assert not ok
+
+
+def test_move_unwraps_continuous_joints_and_succeeds():
+    ctrl, sdk, _, moves, _ = make()
+    sdk.position = [370.0, 180, 180, 180, 180, 180, 180]  # joint_1 one turn up
+    ctrl.step()
+    import math
+    ok, _ = ctrl.request_move([math.radians(15.0)] + [math.pi] * 6)
+    assert ok
+    for _ in range(50):
+        if hasattr(sdk, "move_target"):
+            break
+        time.sleep(0.01)
+    # 15 deg target lands on the 375 deg equivalent, not a full unwind to 15
+    assert sdk.move_target[0] == pytest.approx(375.0)
+    sdk.position = list(sdk.move_target)
+    ctrl.step()
+    for _ in range(50):
+        if moves and moves[-1] != "MOVING":
+            break
+        time.sleep(0.02)
+    assert moves[-1] == "SUCCEEDED"
+    assert ctrl._mode is Mode.IDLE
+
+
+def test_zero_torque_requires_candle_pose():
+    ctrl, sdk, _, _, _ = make()
+    sdk.position = [180.0] * 6 + [100.0]
+    ctrl.step()
+    ok, msg = ctrl.zero_torque_sensors()
+    assert not ok and "[7]" in msg
+    sdk.position = [180.0, 182.0, 179.0, -180.0, 540.0, 180.0, 180.0]
+    ctrl.step()
+    ok, _ = ctrl.zero_torque_sensors()
+    assert ok
+    assert [c for c in sdk.calls if c.startswith("set_torque_zero")] == [
+        f"set_torque_zero({a})" for a in (16, 17, 18, 19, 20, 21, 25)]
+
+
+def test_gravity_optimal_requires_params():
+    with pytest.raises(ValueError):
+        ControllerConfig(gravity_type="optimal").validate()
+
+
+def test_helpers():
+    assert wrap_deg(190.0) == pytest.approx(-170.0)
+    assert wrap_deg(-180.0) == pytest.approx(180.0)
+    assert nearest_equivalent_deg(10.0, 355.0) == pytest.approx(370.0)
+    assert kinova_velocity_to_deg_s(350.0) == pytest.approx(-20.0)
+    assert kinova_velocity_to_deg_s(10.0) == pytest.approx(20.0)

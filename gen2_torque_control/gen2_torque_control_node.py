@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""
+gen2_torque_control_node.py
+───────────────────────────
+ROS 2 joint-torque bridge for the Kinova Gen2 JACO (j2s7s300), talking to
+Kinova's USB SDK directly (kinova-ros's ROS 1 driver is not used). Same
+interface shape as gen3_torque_control, under a gen2_torque_control/ prefix:
+
+  gen2/joint_torque_command               ← Float64MultiArray [N·m × 7]
+  joint_states                            → JointState (pos rad / vel rad/s / eff N·m), 100 Hz
+  gen2_torque_control/status              → String "ENABLED" / "DISABLED"
+  gen2_torque_control/enable              ← std_srvs/SetBool
+  gen2_torque_control/move_to_joint_angles ← Float64MultiArray [rad × 7]
+  gen2_torque_control/move_status         → String IDLE/MOVING/SUCCEEDED/ABORTED/TIMEOUT/FAILED: …
+  gen2_torque_control/abort_move          ← std_srvs/Trigger
+  gen2_torque_control/clear_faults        ← std_srvs/Trigger (restarts the control API)
+  gen2_torque_control/gripper_command     ← std_srvs/SetBool (not supported yet)
+  gen2_torque_control/zero_torque_sensors ← std_srvs/Trigger (candle pose only)
+  gen2_torque_control/firmware_gravity_torque → JointState (effort = firmware gravity estimate)
+
+Gravity compensation is done by the arm's firmware in torque mode, not by
+springcontroller -- run virtual_spring_node with add_gravity_compensation
+false. Commands on gen2/joint_torque_command are added on top of it.
+
+Joint positions are Kinova degrees → radians with no wrapping: the
+j2s7s300 URDF's joint limits are in the same 0..2π convention (e.g.
+joint_2 is 47°..313°), so the two line up one-to-one.
+
+All the safety/state logic lives in controller.py; this file is ROS
+plumbing only. See README.md for setup (udev rule) and the first-test
+procedure.
+
+Service calls:
+  ros2 service call /gen2_torque_control/enable std_srvs/srv/SetBool "{data: true}"
+  ros2 service call /gen2_torque_control/zero_torque_sensors std_srvs/srv/Trigger
+  ros2 topic pub --once /gen2_torque_control/move_to_joint_angles \
+      std_msgs/msg/Float64MultiArray "{data: [3.14,3.14,3.14,3.14,3.14,3.14,3.14]}"
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import signal
+import sys
+
+import rclpy
+from rclpy.node import Node
+from sensor_msgs.msg import JointState
+from std_msgs.msg import Float64MultiArray, String
+from std_srvs.srv import SetBool, Trigger
+
+from gen2_torque_control.controller import ControllerConfig, Feedback, Gen2Controller
+from gen2_torque_control.kinova_sdk import KinovaSdk, default_lib_dir
+
+_DEFAULTS = ControllerConfig()
+
+
+class Gen2TorqueControlNode(Node):
+
+    def __init__(self) -> None:
+        super().__init__("gen2_torque_control")
+
+        self.declare_parameter("kinova_lib_dir", default_lib_dir())
+        self.declare_parameter("serial_number", _DEFAULTS.serial_number)
+        self.declare_parameter("joint_prefix", "j2s7s300")
+        self.declare_parameter("n_joints", _DEFAULTS.n_joints)
+        self.declare_parameter("torque_limit_nm", _DEFAULTS.torque_limit_nm)
+        self.declare_parameter("control_rate_hz", _DEFAULTS.control_rate_hz)
+        self.declare_parameter("cmd_timeout_sec", _DEFAULTS.cmd_timeout_sec)
+        self.declare_parameter("cmd_stale_warn_sec", _DEFAULTS.cmd_stale_warn_sec)
+        self.declare_parameter("sdk_error_disconnect_count",
+                               _DEFAULTS.sdk_error_disconnect_count)
+        self.declare_parameter("move_timeout_sec", _DEFAULTS.move_timeout_sec)
+        self.declare_parameter("move_speed_deg_s", _DEFAULTS.move_speed_deg_s)
+        self.declare_parameter("torque_safety_factor", _DEFAULTS.torque_safety_factor)
+        self.declare_parameter("torque_control_type", _DEFAULTS.torque_control_type)
+        self.declare_parameter("gravity_type", _DEFAULTS.gravity_type)
+        # Empty double arrays can't be declared from a default; use a
+        # one-element placeholder and treat [0.0] as "none".
+        self.declare_parameter("gravity_params", [0.0])
+        self.declare_parameter("gravity_payload", _DEFAULTS.gravity_payload)
+        self.declare_parameter("continuous_joints", _DEFAULTS.continuous_joints)
+        self.declare_parameter("velocity_scale", _DEFAULTS.velocity_scale)
+
+        p = lambda name: self.get_parameter(name).value  # noqa: E731
+        gravity_params = list(p("gravity_params"))
+        if gravity_params == [0.0]:
+            gravity_params = []
+        config = ControllerConfig(
+            n_joints=p("n_joints"),
+            torque_limit_nm=list(p("torque_limit_nm")),
+            control_rate_hz=p("control_rate_hz"),
+            cmd_timeout_sec=p("cmd_timeout_sec"),
+            cmd_stale_warn_sec=p("cmd_stale_warn_sec"),
+            sdk_error_disconnect_count=p("sdk_error_disconnect_count"),
+            move_timeout_sec=p("move_timeout_sec"),
+            move_speed_deg_s=list(p("move_speed_deg_s")),
+            torque_safety_factor=p("torque_safety_factor"),
+            torque_control_type=p("torque_control_type"),
+            gravity_type=p("gravity_type"),
+            gravity_params=gravity_params,
+            gravity_payload=list(p("gravity_payload")),
+            serial_number=p("serial_number"),
+            continuous_joints=list(p("continuous_joints")),
+            velocity_scale=p("velocity_scale"),
+        )
+        prefix = p("joint_prefix")
+        self._joint_names = [f"{prefix}_joint_{i + 1}" for i in range(config.n_joints)]
+        lib_dir = p("kinova_lib_dir")
+
+        self._status_pub = self.create_publisher(String, "gen2_torque_control/status", 10)
+        self._js_pub = self.create_publisher(JointState, "joint_states", 10)
+        self._move_status_pub = self.create_publisher(
+            String, "gen2_torque_control/move_status", 10)
+        self._gravity_pub = self.create_publisher(
+            JointState, "gen2_torque_control/firmware_gravity_torque", 10)
+        self._last_gravity_estimate = None
+
+        self._controller = Gen2Controller(
+            sdk_factory=lambda: KinovaSdk(lib_dir),
+            config=config,
+            log=self.get_logger(),
+            on_status=self._publish_status,
+            on_move_status=lambda s: self._move_status_pub.publish(String(data=s)),
+            on_feedback=self._publish_feedback,
+        )
+
+        self.create_subscription(
+            Float64MultiArray, "gen2/joint_torque_command",
+            lambda msg: self._controller.set_torque_command(msg.data), 10)
+        self.create_subscription(
+            Float64MultiArray, "gen2_torque_control/move_to_joint_angles",
+            self._move_cb, 10)
+
+        self.create_service(SetBool, "gen2_torque_control/enable", self._enable_cb)
+        self.create_service(Trigger, "gen2_torque_control/abort_move",
+                            self._trigger(self._controller.abort_move))
+        self.create_service(Trigger, "gen2_torque_control/clear_faults",
+                            self._trigger(self._controller.clear_faults))
+        self.create_service(Trigger, "gen2_torque_control/zero_torque_sensors",
+                            self._trigger(self._controller.zero_torque_sensors))
+        self.create_service(SetBool, "gen2_torque_control/gripper_command", self._gripper_cb)
+
+        # Keeps status publishing even while disconnected (no control-loop
+        # feedback ticks then), so virtual_spring_node's liveness check and
+        # the UI badge still see a live DISABLED rather than silence.
+        self.create_timer(0.5, self._status_heartbeat)
+
+        connected = self._controller.start()
+        self.get_logger().info(
+            "Gen2 torque control node ready"
+            + ("." if connected else " -- arm not connected yet, retrying every 1 s."))
+
+    def destroy_node(self) -> None:
+        """Callers must ignore SIGINT first (see main())."""
+        self._controller.shutdown()
+        super().destroy_node()
+
+    # ── Publishing ────────────────────────────────────────────────────────────
+
+    def _publish_status(self, enabled: bool) -> None:
+        self._status_pub.publish(String(data="ENABLED" if enabled else "DISABLED"))
+
+    def _status_heartbeat(self) -> None:
+        if not self._controller.connected:
+            self._publish_status(False)
+
+    def _publish_feedback(self, fb: Feedback) -> None:
+        self._publish_status(fb.enabled)
+        msg = JointState()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.name = list(self._joint_names)
+        msg.position = [math.radians(p) for p in fb.position_deg]
+        msg.velocity = [math.radians(v) for v in fb.velocity_deg_s]
+        # kinova-ros passes measured torque through unchanged, and commands
+        # unchanged too -- assumed same sign convention as the command until
+        # checked on hardware (gen3 turned out to need a negation).
+        msg.effort = list(fb.effort_nm)
+        self._js_pub.publish(msg)
+
+        estimate = fb.gravity_estimate_nm
+        if estimate is not None and estimate is not self._last_gravity_estimate:
+            self._last_gravity_estimate = estimate
+            gmsg = JointState()
+            gmsg.header.stamp = msg.header.stamp
+            gmsg.name = list(self._joint_names)
+            gmsg.effort = list(fb.gravity_estimate_nm)
+            self._gravity_pub.publish(gmsg)
+
+    # ── Callbacks ─────────────────────────────────────────────────────────────
+
+    def _enable_cb(self, request: SetBool.Request, response: SetBool.Response):
+        ok, message = (self._controller.enable() if request.data
+                       else self._controller.disable())
+        response.success, response.message = ok, message
+        return response
+
+    def _move_cb(self, msg: Float64MultiArray) -> None:
+        ok, message = self._controller.request_move(list(msg.data))
+        if not ok:
+            self.get_logger().warn(f"move_to_joint_angles: {message} Ignoring.")
+
+    def _gripper_cb(self, request: SetBool.Request, response: SetBool.Response):
+        response.success = False
+        response.message = ("Gripper control is not supported on the Gen2 yet "
+                            "(Robotiq 2F-85 via the wrist connector).")
+        return response
+
+    @staticmethod
+    def _trigger(fn):
+        def cb(request, response):
+            response.success, response.message = fn()
+            return response
+        return cb
+
+
+def main(args=None) -> None:
+    if os.environ.get("ROS_LOCALHOST_ONLY") != "1":
+        print("\n!!! ROS_LOCALHOST_ONLY is not '1' in this shell -- see "
+              "gen3_torque_control's README for why the lab runs with it set.\n",
+              file=sys.stderr)
+    rclpy.init(args=args)
+    node = Gen2TorqueControlNode()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        # A repeat Ctrl-C during cleanup must not skip the position-mode
+        # restore (same as gen3_torque_control's main()).
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()
