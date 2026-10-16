@@ -68,6 +68,25 @@ class ListLog:
     def error(self, m): self.lines.append(("error", m))
 
 
+def test_no_arm_on_usb_is_explained_and_skips_position_restore():
+    log = ListLog()
+    sdk = FakeSdk()
+
+    def init_api():
+        sdk.calls.append("init_api")
+        raise k.KinovaSdkError("InitAPI", k.ERROR_NO_DEVICE_FOUND)
+    sdk.init_api = init_api
+
+    ctrl = Gen2Controller(lambda: sdk, ControllerConfig(), log,
+                          lambda e: None, lambda s: None, lambda f: None)
+    assert not ctrl._connect()
+    ctrl._mark_disconnected("initial connect failed")
+    errors = [m for lvl, m in log.lines if lvl == "error"]
+    assert any("No Kinova arm found on USB" in m for m in errors)
+    # never connected -> no SwitchTrajectoryTorque on an uninitialised API
+    assert not any(c.startswith("switch_trajectory_torque") for c in sdk.calls)
+
+
 def test_sdk_load_error_logged_once_and_not_as_disconnect():
     log = ListLog()
     sdk = FakeSdk()

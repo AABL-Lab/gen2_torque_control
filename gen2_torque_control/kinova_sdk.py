@@ -25,6 +25,8 @@ import os
 from typing import Optional, Sequence
 
 NO_ERROR_KINOVA = 1
+# InitAPI's result when no arm is visible on USB (Kinova.API.USBCommLayerUbuntu.h).
+ERROR_NO_DEVICE_FOUND = 1015
 # Returned by some setters on a benign "normal NACK" (see
 # kinova_comm.cpp's setRobotCOMParam); not treated as an error there.
 JACO_NACK_NORMAL = 2005

@@ -37,7 +37,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional, Protocol, Sequence
 
 from gen2_torque_control.kinova_sdk import (
-    ACTUATOR_ADDRESSES, DIRECTTORQUE, IMPEDANCEANGULAR, IMPEDANCECARTESIAN,
+    ACTUATOR_ADDRESSES, DIRECTTORQUE, ERROR_NO_DEVICE_FOUND, IMPEDANCEANGULAR, IMPEDANCECARTESIAN,
     MANUAL_INPUT, OPTIMAL, KinovaSdkError, KinovaSdkLoadError,
 )
 
@@ -191,6 +191,9 @@ class Gen2Controller:
         # Last "SDK .so not found/loadable" message, so it's logged once per
         # distinct cause rather than on every 1 s retry.
         self._sdk_load_error: Optional[str] = None
+        # Whether InitAPI has ever succeeded -- before that there's no arm
+        # session to switch back to position mode.
+        self._ever_connected = False
         self._sdk_lock = threading.RLock()
         self._state_lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -408,10 +411,24 @@ class Gen2Controller:
                 sdk.stop_control_api()
                 sdk.start_control_api()
                 self._connected = True
+                self._ever_connected = True
                 self._disconnected_since = None
                 self._consecutive_sdk_errors = 0
                 self._log.info(f"Connected to Kinova arm {matches[0].serial}.")
                 return True
+            except KinovaSdkError as exc:
+                if exc.func == "InitAPI" and exc.code == ERROR_NO_DEVICE_FOUND:
+                    self._log_throttled(
+                        "error", "connect_failed",
+                        "No Kinova arm found on USB (InitAPI: ERROR_NO_DEVICE_FOUND). "
+                        "Is the arm powered on, finished booting, and its USB cable "
+                        "plugged into this computer? `lsusb | grep 22cd` should list it.",
+                        5.0)
+                else:
+                    self._log_throttled("error", "connect_failed",
+                                        f"Connect failed: {exc}", 5.0)
+                self._close_sdk()
+                return False
             except Exception as exc:
                 self._log_throttled("error", "connect_failed",
                                     f"Connect failed: {type(exc).__name__}: {exc}", 5.0)
@@ -442,7 +459,8 @@ class Gen2Controller:
         if was is Mode.MOVING:
             self._abort_move.set()
         self._log.error(f"Arm connection lost ({reason}) -- torque control DISABLED.")
-        self._restore_position_mode()
+        if self._ever_connected:
+            self._restore_position_mode()
         self._on_status(False)
 
     def _attempt_reconnect(self) -> None:
