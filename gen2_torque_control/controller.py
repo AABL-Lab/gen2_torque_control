@@ -360,8 +360,9 @@ class Gen2Controller:
                if abs(wrap_deg(p - CANDLE_DEG)) > CANDLE_TOLERANCE_DEG]
         if off:
             return False, (
-                f"Not in the candle pose (all joints at {CANDLE_DEG:.0f} deg +- "
-                f"{CANDLE_TOLERANCE_DEG:.0f}); joints {off} are out. Not zeroing.")
+                f"Not in the candle pose (every joint at pi rad +- "
+                f"{math.radians(CANDLE_TOLERANCE_DEG):.2f} rad); joints {off} are out. "
+                "Not zeroing.")
 
         def zero(sdk):
             for addr in ACTUATOR_ADDRESSES[:self._cfg.n_joints]:

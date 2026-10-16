@@ -31,7 +31,7 @@ the Gen3 through `gen3_torque_control`.
 | `gen2_torque_control/move_status` | `String` | `IDLE` / `MOVING` / `SUCCEEDED` / `ABORTED` / `TIMEOUT` / `FAILED: …` |
 | `gen2_torque_control/abort_move` | `Trigger` | |
 | `gen2_torque_control/clear_faults` | `Trigger` | restarts the SDK control API (Gen2 has no fault-clear call) |
-| `gen2_torque_control/zero_torque_sensors` | `Trigger` | candle pose only (all joints 180° ± 5°) |
+| `gen2_torque_control/zero_torque_sensors` | `Trigger` | candle pose only (every joint π ± 0.09 rad) |
 | `gen2_torque_control/firmware_gravity_torque` | `JointState` (effort) | firmware's own gravity-torque estimate, 10 Hz |
 | `gen2_torque_control/gripper_command` | `SetBool` | not supported yet |
 
@@ -81,7 +81,15 @@ the Gen3 through `gen3_torque_control`.
 1. **Torque disabled.**
    - Check that `/gen2/joint_states_lowlevel` angles match the arm's own readout. With the arm upright they should all read about π.
    - Check that `firmware_gravity_torque` publishes.
-2. **Candle pose** (all joints 180°) → `ros2 service call /gen2_torque_control/zero_torque_sensors std_srvs/srv/Trigger`.
+2. **Candle pose** (every joint at π rad, arm straight up).
+   - Move there with the arm's own position controller:
+     ```
+     ros2 topic pub --once /gen2_torque_control/move_to_joint_angles std_msgs/msg/Float64MultiArray "{data: [3.14159, 3.14159, 3.14159, 3.14159, 3.14159, 3.14159, 3.14159]}"
+     ```
+   - Then zero the torque sensors:
+     ```
+     ros2 service call /gen2_torque_control/zero_torque_sensors std_srvs/srv/Trigger
+     ```
 3. **Enable at candle with zero commands.**
    ```
    ros2 topic pub -r 100 /gen2/joint_torque_command std_msgs/msg/Float64MultiArray "{data: [0,0,0,0,0,0,0]}"
