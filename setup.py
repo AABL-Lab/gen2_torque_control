@@ -13,6 +13,12 @@ setup(
             ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
         ('share/' + package_name + '/launch', glob.glob('launch/*.launch.py')),
+        # Kinova's Gen2 USB SDK (from kinova-ros), so nothing at runtime
+        # depends on a ROS 1 checkout. See kinova_sdk.candidate_lib_dirs.
+        ('share/' + package_name + '/lib/x86_64-linux-gnu',
+            glob.glob('lib/x86_64-linux-gnu/*.so')),
+        ('share/' + package_name + '/lib', ['lib/LICENSE.kinova']),
+        ('share/' + package_name + '/udev', glob.glob('udev/*.rules')),
     ],
     package_data={'': ['py.typed']},
     install_requires=['setuptools'],

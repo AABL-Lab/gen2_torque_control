@@ -191,9 +191,58 @@ class KinovaSdkError(RuntimeError):
         self.code = code
 
 
+class KinovaSdkLoadError(OSError):
+    """The SDK's .so files couldn't be found or loaded -- a setup problem,
+    not a lost connection to the arm."""
+
+
+LIB_DIR_ENV = "KINOVA_SDK_LIB_DIR"
+
+# Fallbacks after the installed copy: kinova-ros's own lib dir, in its
+# current and previous checkout locations.
+_FALLBACK_LIB_DIRS = (
+    "~/sandbox/third_party/kinova-ros/kinova_driver/lib/x86_64-linux-gnu",
+    "~/sandbox/src/kinova-ros/kinova_driver/lib/x86_64-linux-gnu",
+)
+
+
+def _installed_lib_dir() -> Optional[str]:
+    try:
+        from ament_index_python.packages import get_package_share_directory
+        return os.path.join(
+            get_package_share_directory("gen2_torque_control"), "lib", "x86_64-linux-gnu")
+    except Exception:
+        return None
+
+
+def candidate_lib_dirs(explicit: str = "") -> list[str]:
+    """Where to look for the SDK, in order: explicit path, $KINOVA_SDK_LIB_DIR,
+    this package's installed copy, then kinova-ros checkouts."""
+    dirs = [explicit, os.environ.get(LIB_DIR_ENV, ""), _installed_lib_dir() or "",
+            *_FALLBACK_LIB_DIRS]
+    return [os.path.expanduser(d) for d in dirs if d]
+
+
+def resolve_lib_dir(explicit: str = "") -> str:
+    """First candidate directory that holds both SDK libraries."""
+    tried = candidate_lib_dirs(explicit)
+    for d in tried:
+        if all(os.path.isfile(os.path.join(d, n))
+               for n in (USB_COMM_LIBRARY, USB_COMMAND_LIBRARY)):
+            return d
+    raise KinovaSdkLoadError(
+        f"Kinova SDK ({USB_COMMAND_LIBRARY}, {USB_COMM_LIBRARY}) not found in any of: "
+        f"{tried}. Rebuild gen2_torque_control (it installs its own copy), or set "
+        f"kinova_lib_dir / ${LIB_DIR_ENV}.")
+
+
 def default_lib_dir() -> str:
-    return os.path.expanduser(
-        "~/sandbox/src/kinova-ros/kinova_driver/lib/x86_64-linux-gnu")
+    """resolve_lib_dir(), or the first candidate if none has the libraries
+    (so callers get a path to report rather than an exception)."""
+    try:
+        return resolve_lib_dir()
+    except KinovaSdkLoadError:
+        return candidate_lib_dirs()[0]
 
 
 def _float_array(array_type, values: Sequence[float]):
@@ -209,13 +258,17 @@ class KinovaSdk:
     """Loads the Gen2 USB SDK and exposes the subset springcontroller needs."""
 
     def __init__(self, lib_dir: Optional[str] = None) -> None:
-        lib_dir = lib_dir or default_lib_dir()
-        # The comm layer must be loaded first and RTLD_GLOBAL: the command
-        # layer dlopen()s it internally by bare file name, same as
-        # kinova_api.cpp's loadLibraries() order.
+        self.lib_dir = resolve_lib_dir(lib_dir or "")
+        # The comm layer must be loaded first and RTLD_GLOBAL, same as
+        # kinova_api.cpp's loadLibraries() order. The command layer also
+        # dlopen()s the comm layer itself by bare file name, so lib_dir must
+        # be on LD_LIBRARY_PATH from process start (the launch file sets it).
         mode = ctypes.RTLD_GLOBAL
-        self._comm = ctypes.CDLL(os.path.join(lib_dir, USB_COMM_LIBRARY), mode=mode)
-        self._lib = ctypes.CDLL(os.path.join(lib_dir, USB_COMMAND_LIBRARY), mode=mode)
+        try:
+            self._comm = ctypes.CDLL(os.path.join(self.lib_dir, USB_COMM_LIBRARY), mode=mode)
+            self._lib = ctypes.CDLL(os.path.join(self.lib_dir, USB_COMMAND_LIBRARY), mode=mode)
+        except OSError as exc:
+            raise KinovaSdkLoadError(f"Could not load the Kinova SDK from {self.lib_dir}: {exc}")
         self._fn = {}
         for name, argtypes in _SIGNATURES.items():
             fn = getattr(self._lib, name)

@@ -51,7 +51,7 @@ from std_msgs.msg import Float64MultiArray, String
 from std_srvs.srv import SetBool, Trigger
 
 from gen2_torque_control.controller import ControllerConfig, Feedback, Gen2Controller
-from gen2_torque_control.kinova_sdk import KinovaSdk, default_lib_dir
+from gen2_torque_control.kinova_sdk import KinovaSdk, KinovaSdkLoadError, resolve_lib_dir
 
 _DEFAULTS = ControllerConfig()
 
@@ -61,7 +61,9 @@ class Gen2TorqueControlNode(Node):
     def __init__(self) -> None:
         super().__init__("gen2_torque_control")
 
-        self.declare_parameter("kinova_lib_dir", default_lib_dir())
+        # Empty: search (see kinova_sdk.candidate_lib_dirs) -- normally this
+        # package's own installed copy.
+        self.declare_parameter("kinova_lib_dir", "")
         self.declare_parameter("serial_number", _DEFAULTS.serial_number)
         self.declare_parameter("joint_prefix", "j2s7s300")
         self.declare_parameter("n_joints", _DEFAULTS.n_joints)
@@ -108,6 +110,7 @@ class Gen2TorqueControlNode(Node):
         prefix = p("joint_prefix")
         self._joint_names = [f"{prefix}_joint_{i + 1}" for i in range(config.n_joints)]
         lib_dir = p("kinova_lib_dir")
+        self._warn_if_not_on_ld_library_path(lib_dir)
 
         self._status_pub = self.create_publisher(String, "gen2_torque_control/status", 10)
         self._js_pub = self.create_publisher(JointState, "joint_states", 10)
@@ -118,7 +121,7 @@ class Gen2TorqueControlNode(Node):
         self._last_gravity_estimate = None
 
         self._controller = Gen2Controller(
-            sdk_factory=lambda: KinovaSdk(lib_dir),
+            sdk_factory=lambda: KinovaSdk(lib_dir or None),
             config=config,
             log=self.get_logger(),
             on_status=self._publish_status,
@@ -148,9 +151,29 @@ class Gen2TorqueControlNode(Node):
         self.create_timer(0.5, self._status_heartbeat)
 
         connected = self._controller.start()
-        self.get_logger().info(
-            "Gen2 torque control node ready"
-            + ("." if connected else " -- arm not connected yet, retrying every 1 s."))
+        if connected:
+            state = "."
+        elif not self._controller.sdk_loaded:
+            state = " -- Kinova SDK not loaded (see error above), retrying every 1 s."
+        else:
+            state = " -- arm not connected yet, retrying every 1 s."
+        self.get_logger().info("Gen2 torque control node ready" + state)
+
+    def _warn_if_not_on_ld_library_path(self, lib_dir: str) -> None:
+        """The SDK's command layer dlopen()s its comm layer by bare file name,
+        which only searches LD_LIBRARY_PATH as it was when the process
+        started -- gen2_torque_control.launch.py sets it; a bare `ros2 run`
+        doesn't."""
+        try:
+            resolved = resolve_lib_dir(lib_dir)
+        except KinovaSdkLoadError:
+            return  # reported by the controller
+        on_path = os.environ.get("LD_LIBRARY_PATH", "").split(":")
+        if os.path.realpath(resolved) not in {os.path.realpath(d) for d in on_path if d}:
+            self.get_logger().warn(
+                f"{resolved} is not on LD_LIBRARY_PATH; InitAPI may fail to find "
+                "USBCommLayerUbuntu.so. Start via gen2_torque_control.launch.py, "
+                f"or export LD_LIBRARY_PATH={resolved}:$LD_LIBRARY_PATH.")
 
     def destroy_node(self) -> None:
         """Callers must ignore SIGINT first (see main())."""

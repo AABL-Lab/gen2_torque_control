@@ -38,7 +38,7 @@ from typing import Callable, Optional, Protocol, Sequence
 
 from gen2_torque_control.kinova_sdk import (
     ACTUATOR_ADDRESSES, DIRECTTORQUE, IMPEDANCEANGULAR, IMPEDANCECARTESIAN,
-    MANUAL_INPUT, OPTIMAL, KinovaSdkError,
+    MANUAL_INPUT, OPTIMAL, KinovaSdkError, KinovaSdkLoadError,
 )
 
 # Bound on waiting for _sdk_lock from anything on the disable/shutdown/
@@ -188,6 +188,9 @@ class Gen2Controller:
         self._on_feedback = on_feedback
 
         self._sdk = None
+        # Last "SDK .so not found/loadable" message, so it's logged once per
+        # distinct cause rather than on every 1 s retry.
+        self._sdk_load_error: Optional[str] = None
         self._sdk_lock = threading.RLock()
         self._state_lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -217,12 +220,18 @@ class Gen2Controller:
     def connected(self) -> bool:
         return self._connected
 
+    @property
+    def sdk_loaded(self) -> bool:
+        return self._sdk is not None
+
     def start(self) -> bool:
         """Connect and start the control thread. False if the first connect failed
         (the thread still starts and keeps retrying)."""
         ok = self._connect()
-        if not ok:
-            self._mark_disconnected("initial connect failed")
+        if not ok and self.sdk_loaded:
+            self._mark_disconnected("initial connect failed -- see the error above")
+        elif not ok:
+            self._on_status(False)
         self._thread = threading.Thread(target=self._run, daemon=True, name="gen2_control")
         self._thread.start()
         self._on_move_status("IDLE")
@@ -361,9 +370,20 @@ class Gen2Controller:
 
     def _connect(self) -> bool:
         with self._sdk_lock:
-            try:
-                if self._sdk is None:
+            if self._sdk is None:
+                try:
                     self._sdk = self._sdk_factory()
+                except KinovaSdkLoadError as exc:
+                    if str(exc) != self._sdk_load_error:
+                        self._log.error(
+                            f"Kinova SDK not loaded: {exc} Retrying every "
+                            f"{RECONNECT_INTERVAL_SEC:.0f} s.")
+                        self._sdk_load_error = str(exc)
+                    return False
+                if self._sdk_load_error is not None:
+                    self._log.info("Kinova SDK loaded.")
+                    self._sdk_load_error = None
+            try:
                 sdk = self._sdk
                 sdk.init_api()
                 devices = sdk.get_devices()
@@ -430,7 +450,9 @@ class Gen2Controller:
         if self._connect():
             self._log.info("Reconnected to the arm -- ready to re-enable.")
             return
-        if self._disconnected_since is not None:
+        # A missing SDK is reported once by _connect; the "check the arm's
+        # power/USB" advice below would point at the wrong thing.
+        if self.sdk_loaded and self._disconnected_since is not None:
             down_for = time.perf_counter() - self._disconnected_since
             if down_for > DEAD_LINK_WARN_AFTER_SEC:
                 self._log_throttled(

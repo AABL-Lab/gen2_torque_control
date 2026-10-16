@@ -5,7 +5,12 @@ so springcontroller's virtual springs can drive it the same way they drive
 the Gen3 through `gen3_torque_control`.
 
 - Talks to Kinova's prebuilt USB SDK (`USBCommandLayerUbuntu.so`) directly via
-  ctypes. kinova-ros is ROS 1, so it isn't used, only its `.so` files and headers.
+  ctypes. kinova-ros is ROS 1, so it isn't used at runtime.
+  - The two x86_64 `.so` files are bundled in `lib/` (Kinova's license is in `lib/LICENSE.kinova`) and installed with the package.
+  - So a deployment machine needs no ROS 1 checkout.
+- SDK lookup order: the `kinova_lib_dir` param/launch arg, then `$KINOVA_SDK_LIB_DIR`, then this package's installed copy, then `~/sandbox/third_party/kinova-ros/...`.
+  - The launch file also puts that directory on `LD_LIBRARY_PATH`, which the SDK needs from process start.
+  - A bare `ros2 run` doesn't, and the node warns if it's missing.
 - **Low-level torque mode only**: `SwitchTrajectoryTorque(TORQUE)` +
   `SendAngularTorqueCommand` at 100 Hz. Never `StartForceControl`, which is an
   admittance controller wrapped around the position controller.
@@ -53,7 +58,7 @@ the Gen3 through `gen3_torque_control`.
 
 1. USB permissions (one-time):
    ```
-   sudo cp ~/sandbox/src/kinova-ros/kinova_driver/udev/10-kinova-arm.rules /etc/udev/rules.d/
+   sudo cp ~/sandbox/src/gen2_torque_control/udev/10-kinova-arm.rules /etc/udev/rules.d/
    sudo udevadm control --reload-rules && sudo udevadm trigger
    ```
    Then unplug/replug the arm's USB.
