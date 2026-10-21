@@ -1,6 +1,6 @@
 """In-memory stand-in for kinova_sdk.KinovaSdk, recording every call."""
 
-from gen2_torque_control.kinova_sdk import KinovaSdkError
+from gen2_torque_control.kinova_sdk import KinovaSdkError, QuickStatus, SPHERICAL_7DOF_SERVICE
 
 
 class FakeDevice:
@@ -21,6 +21,7 @@ class FakeSdk:
         self.fail: set[str] = set()       # method names that raise
         self.refuse_torque_mode = False   # SwitchTrajectoryTorque accepted, mode stays 0
         self.devices = [FakeDevice()]
+        self.robot_type = SPHERICAL_7DOF_SERVICE
 
     def _rec(self, name: str) -> None:
         self.calls.append(name)
@@ -35,6 +36,25 @@ class FakeSdk:
         return list(self.devices)
 
     def set_active_device(self, d): self._rec("set_active_device")
+
+    def get_api_version(self):
+        self._rec("get_api_version")
+        return (5, 2, 0)
+
+    def get_general_informations(self):
+        self._rec("get_general_informations")
+        return b""
+
+    def get_client_model(self):
+        self._rec("get_client_model")
+        return "j2s7s300"
+
+    def get_quick_status(self):
+        self._rec("get_quick_status")
+        status = QuickStatus()
+        status.RobotType = self.robot_type
+        return status
+
     def start_control_api(self): self._rec("start_control_api")
     def stop_control_api(self): self._rec("stop_control_api")
     def set_torque_control_type(self, t): self._rec("set_torque_control_type")

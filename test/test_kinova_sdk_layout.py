@@ -19,6 +19,9 @@ def test_struct_sizes_match_headers():
     assert ctypes.sizeof(k.AngularPosition) == 40
     assert ctypes.sizeof(k.KinovaDevice) == 60
     assert ctypes.sizeof(k.TrajectoryFIFO) == 12
+    assert ctypes.sizeof(k.QuickStatus) == 14
+    assert k.QuickStatus.RobotType.offset == 11
+    assert k.QuickStatus.TorqueSensorsStatus.offset == 13
 
 
 @pytest.mark.skipif(not HAVE_LIBS, reason="Kinova SDK .so not found")

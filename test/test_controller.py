@@ -233,3 +233,44 @@ def test_helpers():
     assert nearest_equivalent_deg(10.0, 355.0) == pytest.approx(370.0)
     assert kinova_velocity_to_deg_s(350.0) == pytest.approx(-20.0)
     assert kinova_velocity_to_deg_s(10.0) == pytest.approx(20.0)
+
+
+def test_connect_queries_arm_like_kinova_ros():
+    ctrl, sdk, _, _, _ = make()
+    seq = sdk.calls
+    order = ["get_api_version", "init_api", "get_devices", "set_active_device",
+             "get_general_informations", "get_client_model", "get_quick_status",
+             "start_control_api"]
+    assert [c for c in seq if c in order][:len(order)] == order
+
+
+def test_wrong_robot_type_is_reported():
+    sdk = FakeSdk()
+    sdk.robot_type = 7  # SPHERICAL_6DOF_SERVICE
+    log = ListLog()
+    ctrl = Gen2Controller(lambda: sdk, ControllerConfig(), log,
+                          lambda e: None, lambda s: None, lambda f: None)
+    assert ctrl._connect()
+    assert any("SPHERICAL_6DOF_SERVICE" in m for lvl, m in log.lines if lvl == "error")
+
+
+def test_silent_joint_blocks_enable_and_recovers():
+    ctrl, sdk, _, _, _ = make()
+    sdk.position = [180.0] * 6 + [0.0]  # joint 7: exactly 0 pos/vel/effort
+    for _ in range(20):
+        ctrl.step()
+    ok, msg = ctrl.enable()
+    assert not ok and "[7]" in msg
+    sdk.position = [180.0] * 6 + [0.5]
+    ctrl.step()
+    assert ctrl.enable()[0]
+
+
+def test_joint_going_silent_while_enabled_disables():
+    ctrl, sdk, status, _, _ = make()
+    assert ctrl.enable()[0]
+    sdk.position = [180.0] * 6 + [0.0]
+    for _ in range(20):
+        ctrl.set_torque_command([0.0] * 7)
+        ctrl.step()
+    assert not ctrl.enabled and status[-1] is False

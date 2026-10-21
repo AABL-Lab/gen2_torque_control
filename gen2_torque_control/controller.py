@@ -38,7 +38,7 @@ from typing import Callable, Optional, Protocol, Sequence
 
 from gen2_torque_control.kinova_sdk import (
     ACTUATOR_ADDRESSES, DIRECTTORQUE, ERROR_NO_DEVICE_FOUND, IMPEDANCEANGULAR, IMPEDANCECARTESIAN,
-    KinovaSdkError, KinovaSdkLoadError,
+    KinovaSdkError, KinovaSdkLoadError, ROBOT_TYPE_NAMES, SPHERICAL_7DOF_SERVICE,
 )
 from gen2_torque_control.torque_switch import TorqueSetup, configure, switch_and_confirm
 
@@ -62,6 +62,11 @@ MOVE_STALL_SEC = 1.0
 # 180 deg, arm pointing straight up), per the kinova-ros README.
 CANDLE_DEG = 180.0
 CANDLE_TOLERANCE_DEG = 5.0
+
+# A joint whose position, velocity and effort all read exactly 0.0 for this
+# many consecutive ticks (0.2 s at 100 Hz) isn't being reported by the SDK --
+# a real encoder/torque sensor is never that exact.
+SILENT_JOINT_TICKS = 20
 
 # "firmware_default": never call SetTorqueControlType, as kinova-ros doesn't.
 TORQUE_CONTROL_TYPES = {
@@ -225,6 +230,10 @@ class Gen2Controller:
         self._tick = 0
         self._last_position_deg: Optional[list[float]] = None
         self._last_gravity_estimate: Optional[list[float]] = None
+        # Joints whose position, velocity and effort have all read exactly
+        # 0.0 for SILENT_JOINT_TICKS ticks -- see _update_silent_joints.
+        self._zero_ticks = [0] * config.n_joints
+        self._silent_joints: set[int] = set()
         self._log_gate_times: dict[str, float] = {}
 
     # ── Public API ────────────────────────────────────────────────────────────
@@ -287,6 +296,11 @@ class Gen2Controller:
                 return False, f"Cannot enable while {self._mode.value}."
             if not self._connected:
                 return False, "Arm not connected."
+            if self._silent_joints:
+                joints = sorted(j + 1 for j in self._silent_joints)
+                return False, (f"Joint(s) {joints} report no data (exactly 0 position, "
+                               "velocity and effort) -- not enabling torque on an arm "
+                               "whose joints can't all be read.")
             self._mode = Mode.ENABLING
         ok, msg = self._enter_torque_mode()
         with self._state_lock:
@@ -404,6 +418,14 @@ class Gen2Controller:
                     self._sdk_load_error = None
             try:
                 sdk = self._sdk
+                # Same query sequence as kinova-ros's KinovaComm constructor
+                # (GetAPIVersion; InitAPI; devices; SetActiveDevice;
+                # GetGeneralInformations; GetClientConfigurations;
+                # GetQuickStatus; then the control-API kick), which reads
+                # joint 7 correctly on this arm. With the info queries
+                # skipped, joint 7 read back as exactly 0 (whether they're
+                # what fixes it is unconfirmed -- see _update_silent_joints).
+                api_version = sdk.get_api_version()
                 sdk.init_api()
                 devices = sdk.get_devices()
                 if not devices:
@@ -420,6 +442,19 @@ class Gen2Controller:
                     self._close_sdk()
                     return False
                 sdk.set_active_device(matches[0])
+                sdk.get_general_informations()
+                model = sdk.get_client_model()
+                status = sdk.get_quick_status()
+                robot_type = ROBOT_TYPE_NAMES.get(status.RobotType, str(status.RobotType))
+                self._log.info(
+                    f"Kinova API {'.'.join(map(str, api_version))}; arm model {model!r}, "
+                    f"robot type {robot_type}, torque sensors status "
+                    f"{status.TorqueSensorsStatus}.")
+                if self._cfg.n_joints == 7 and status.RobotType != SPHERICAL_7DOF_SERVICE:
+                    self._log.error(
+                        f"The arm reports robot type {robot_type}, not "
+                        "SPHERICAL_7DOF_SERVICE -- the controller may not report or "
+                        "drive all 7 joints.")
                 # kinova_comm.cpp: "On a cold boot the arm may not respond to
                 # commands from the API right away. This kick-starts the
                 # Control API so that it's ready to go."
@@ -632,6 +667,8 @@ class Gen2Controller:
                 "threshold or the firmware's command-inactivity timeout)")
             mode = Mode.IDLE
 
+        self._update_silent_joints(pos, vel, eff)
+
         with self._state_lock:
             self._last_position_deg = list(pos)
             enabled = self._mode is Mode.TORQUE
@@ -642,6 +679,24 @@ class Gen2Controller:
             gravity_estimate_nm=self._last_gravity_estimate,
             enabled=enabled,
         ))
+
+    def _update_silent_joints(self, pos, vel, eff) -> None:
+        for i, (p, v, e) in enumerate(zip(pos, vel, eff)):
+            if p == 0.0 and v == 0.0 and e == 0.0:
+                self._zero_ticks[i] += 1
+                if self._zero_ticks[i] == SILENT_JOINT_TICKS:
+                    self._silent_joints.add(i)
+                    self._log.error(
+                        f"Joint {i + 1} reports exactly 0 position, velocity and effort "
+                        "-- the arm isn't sending data for it. Torque enable is blocked "
+                        "until it does.")
+                    if self.enabled:
+                        self._force_disable(f"Joint {i + 1} stopped reporting")
+            else:
+                if i in self._silent_joints:
+                    self._silent_joints.discard(i)
+                    self._log.info(f"Joint {i + 1} is reporting data again.")
+                self._zero_ticks[i] = 0
 
     def _watchdog_tripped(self, last_cmd: Optional[float]) -> bool:
         age = float("inf") if last_cmd is None else time.perf_counter() - last_cmd

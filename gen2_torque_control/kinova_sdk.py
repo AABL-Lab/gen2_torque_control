@@ -127,6 +127,35 @@ class TrajectoryFIFO(ctypes.Structure):
     ]
 
 
+class QuickStatus(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_ubyte) for n in (
+        "Finger1Status", "Finger2Status", "Finger3Status", "RetractType",
+        "RetractComplexity", "ControlEnableStatus", "ControlActiveModule",
+        "ControlFrameType", "CartesianFaultState", "ForceControlStatus",
+        "CurrentLimitationStatus", "RobotType", "RobotEdition", "TorqueSensorsStatus",
+    )]
+
+
+# ROBOT_TYPE (KinovaTypes.h)
+ROBOT_TYPE_NAMES = {
+    0: "JACOV1_ASSISTIVE", 1: "MICO_6DOF_SERVICE", 2: "MICO_4DOF_SERVICE",
+    3: "JACOV2_6DOF_SERVICE", 4: "JACOV2_4DOF_SERVICE", 5: "MICO_6DOF_ASSISTIVE",
+    6: "JACOV2_6DOF_ASSISTIVE", 7: "SPHERICAL_6DOF_SERVICE", 8: "SPHERICAL_7DOF_SERVICE",
+    254: "GENERIC_ROBOT", 255: "ROBOT_ERROR",
+}
+SPHERICAL_7DOF_SERVICE = 8
+
+# GeneralInformations / ClientConfigurations are only fetched (kinova-ros
+# fetches them during connect), not parsed beyond the model string, so they
+# are opaque buffers of sizeof() from the real headers (g++, x86_64).
+GENERAL_INFORMATIONS_SIZE = 920
+CLIENT_CONFIGURATIONS_SIZE = 2480
+CLIENT_CONFIG_MODEL_OFFSET = 80
+GeneralInformationsBuffer = ctypes.c_ubyte * GENERAL_INFORMATIONS_SIZE
+ClientConfigurationsBuffer = ctypes.c_ubyte * CLIENT_CONFIGURATIONS_SIZE
+API_VERSION_COUNT = 3
+
+
 class KinovaDevice(ctypes.Structure):
     _fields_ = [
         ("SerialNumber", ctypes.c_char * SERIAL_LENGTH),
@@ -159,6 +188,10 @@ _SIGNATURES: dict[str, list] = {
     "RefresDevicesList": [],  # sic -- the SDK's own spelling
     "GetDevices": [DeviceArray, _P(_I)],
     "SetActiveDevice": [KinovaDevice],
+    "GetAPIVersion": [ctypes.c_int * API_VERSION_COUNT],
+    "GetGeneralInformations": [_P(GeneralInformationsBuffer)],
+    "GetClientConfigurations": [_P(ClientConfigurationsBuffer)],
+    "GetQuickStatus": [_P(QuickStatus)],
     "StartControlAPI": [],
     "StopControlAPI": [],
     "SetAngularControl": [],
@@ -303,6 +336,28 @@ class KinovaSdk:
 
     def set_active_device(self, device: KinovaDevice) -> None:
         self._call("SetActiveDevice", device)
+
+    def get_api_version(self) -> tuple[int, ...]:
+        version = (ctypes.c_int * API_VERSION_COUNT)()
+        self._call("GetAPIVersion", version)
+        return tuple(version)
+
+    def get_general_informations(self) -> bytes:
+        buf = GeneralInformationsBuffer()
+        self._call("GetGeneralInformations", ctypes.byref(buf))
+        return bytes(buf)
+
+    def get_client_model(self) -> str:
+        """ClientConfigurations.Model, e.g. "j2s7s300" on a correctly set-up arm."""
+        buf = ClientConfigurationsBuffer()
+        self._call("GetClientConfigurations", ctypes.byref(buf))
+        raw = bytes(buf[CLIENT_CONFIG_MODEL_OFFSET:CLIENT_CONFIG_MODEL_OFFSET + SERIAL_LENGTH])
+        return raw.split(b"\x00", 1)[0].decode(errors="replace").strip()
+
+    def get_quick_status(self) -> QuickStatus:
+        status = QuickStatus()
+        self._call("GetQuickStatus", ctypes.byref(status))
+        return status
 
     def start_control_api(self) -> None:
         self._call("StartControlAPI")
