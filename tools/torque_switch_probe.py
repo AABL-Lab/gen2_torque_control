@@ -28,7 +28,9 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from gen2_torque_control.controller import CANDLE_DEG, CANDLE_TOLERANCE_DEG, wrap_deg  # noqa: E402
-from gen2_torque_control.kinova_sdk import KinovaSdk, resolve_lib_dir  # noqa: E402
+from gen2_torque_control.kinova_sdk import (  # noqa: E402
+    ROBOT_TYPE_NAMES, KinovaSdk, resolve_lib_dir,
+)
 from gen2_torque_control.torque_switch import probe_variants, run_probe_variant  # noqa: E402
 
 N_JOINTS = 7
@@ -66,12 +68,20 @@ def main() -> None:
     lib_dir = resolve_lib_dir(args.lib_dir)
     _ensure_ld_library_path(lib_dir)
     sdk = KinovaSdk(lib_dir)
+    # Same connect sequence as the bridge (controller._connect), which
+    # mirrors kinova-ros's.
+    sdk.get_api_version()
     sdk.init_api()
     try:
         devices = sdk.get_devices()
         if not devices:
             sys.exit("No Kinova arm found on USB.")
         sdk.set_active_device(devices[0])
+        sdk.get_general_informations()
+        print(f"Arm model {sdk.get_client_model()!r}, robot type "
+              f"{ROBOT_TYPE_NAMES.get(sdk.get_quick_status().RobotType, '?')}")
+        sdk.start_control_api()
+        sdk.stop_control_api()
         sdk.start_control_api()
 
         pos = sdk.get_angular_position()[:N_JOINTS]
