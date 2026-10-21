@@ -38,8 +38,9 @@ from typing import Callable, Optional, Protocol, Sequence
 
 from gen2_torque_control.kinova_sdk import (
     ACTUATOR_ADDRESSES, DIRECTTORQUE, ERROR_NO_DEVICE_FOUND, IMPEDANCEANGULAR, IMPEDANCECARTESIAN,
-    MANUAL_INPUT, OPTIMAL, KinovaSdkError, KinovaSdkLoadError,
+    KinovaSdkError, KinovaSdkLoadError,
 )
+from gen2_torque_control.torque_switch import TorqueSetup, configure, switch_and_confirm
 
 # Bound on waiting for _sdk_lock from anything on the disable/shutdown/
 # service path, so a wedged SDK call elsewhere can't hang those too.
@@ -62,7 +63,9 @@ MOVE_STALL_SEC = 1.0
 CANDLE_DEG = 180.0
 CANDLE_TOLERANCE_DEG = 5.0
 
+# "firmware_default": never call SetTorqueControlType, as kinova-ros doesn't.
 TORQUE_CONTROL_TYPES = {
+    "firmware_default": None,
     "direct": DIRECTTORQUE,
     "impedance_angular": IMPEDANCEANGULAR,
     "impedance_cartesian": IMPEDANCECARTESIAN,
@@ -97,7 +100,15 @@ class ControllerConfig:
     # speedParameter1/2.
     move_speed_deg_s: list[float] = field(default_factory=lambda: [10.0, 20.0])
     torque_safety_factor: float = 1.0
-    torque_control_type: str = "direct"
+    torque_control_type: str = "firmware_default"
+    # SetTorqueInactivityType: what the firmware does if torque commands stop
+    # for 250 ms (0: back to position mode, 1: zero torque). -1: don't call
+    # it (kinova-ros doesn't; Jaco2's default is 1, a gravity-compensated
+    # hold). cmd_timeout_sec's own watchdog applies either way.
+    torque_inactivity_type: int = -1
+    # How long to wait for GetTrajectoryTorqueMode to report torque mode
+    # after SwitchTrajectoryTorque(TORQUE).
+    torque_mode_confirm_sec: float = 2.0
     gravity_type: str = "unchanged"
     gravity_params: list[float] = field(default_factory=list)
     # [mass_kg, com_x, com_y, com_z]
@@ -123,6 +134,10 @@ class ControllerConfig:
         if self.torque_control_type not in TORQUE_CONTROL_TYPES:
             raise ValueError(
                 f"torque_control_type must be one of {sorted(TORQUE_CONTROL_TYPES)}.")
+        if self.torque_inactivity_type not in (-1, 0, 1):
+            raise ValueError("torque_inactivity_type must be -1 (don't set), 0 or 1.")
+        if self.torque_mode_confirm_sec <= 0:
+            raise ValueError("torque_mode_confirm_sec must be > 0.")
         if self.gravity_type not in GRAVITY_TYPES:
             raise ValueError(f"gravity_type must be one of {GRAVITY_TYPES}.")
         if self.gravity_type != "unchanged" and not self.gravity_params:
@@ -490,39 +505,25 @@ class Gen2Controller:
         try:
             sdk = self._sdk
             cfg = self._cfg
-            sdk.set_torque_control_type(TORQUE_CONTROL_TYPES[cfg.torque_control_type])
-            sdk.set_torque_safety_factor(cfg.torque_safety_factor)
-            sdk.set_torque_inactivity_type(0)
-            if cfg.gravity_type == "optimal":
-                sdk.set_gravity_optimal_z_param(cfg.gravity_params)
-                sdk.set_gravity_type(OPTIMAL)
-            elif cfg.gravity_type == "manual":
-                sdk.set_gravity_manual_input_param(cfg.gravity_params)
-                sdk.set_gravity_type(MANUAL_INPUT)
-            sdk.set_gravity_payload(cfg.gravity_payload)
-
-            # Prime the command stream with zeros before switching, as
-            # kinova-ros's gravity_compensated_mode demo does, so the first
-            # torque-mode frame the firmware sees is a zero command.
-            zeros = [0.0] * cfg.n_joints
-            for _ in range(10):
-                sdk.send_angular_torque_command(zeros)
-                time.sleep(0.01)
-            sdk.switch_trajectory_torque(True)
-
-            deadline = time.perf_counter() + 0.5
-            while True:
-                sdk.send_angular_torque_command(zeros)
-                if sdk.get_trajectory_torque_mode() == 1:
-                    break
-                if time.perf_counter() > deadline:
-                    sdk.switch_trajectory_torque(False)
-                    return False, ("SwitchTrajectoryTorque(TORQUE) accepted but the "
-                                   "arm never reported torque mode -- staying in "
-                                   "position mode.")
-                time.sleep(0.01)
+            configure(sdk, TorqueSetup(
+                safety_factor=cfg.torque_safety_factor,
+                payload=cfg.gravity_payload,
+                control_type=TORQUE_CONTROL_TYPES[cfg.torque_control_type],
+                inactivity_type=(None if cfg.torque_inactivity_type < 0
+                                 else cfg.torque_inactivity_type),
+                gravity_type=cfg.gravity_type,
+                gravity_params=cfg.gravity_params,
+            ))
+            result = switch_and_confirm(sdk, cfg.n_joints, cfg.torque_mode_confirm_sec)
+            if not result.ok:
+                sdk.switch_trajectory_torque(False)
+                return False, ("SwitchTrajectoryTorque(TORQUE) accepted but the arm never "
+                               f"reported torque mode ({result.describe()}) -- staying in "
+                               "position mode. tools/torque_switch_probe.py tests which "
+                               "setup step is responsible.")
             return True, (f"Torque control ENABLED ({cfg.torque_control_type}, "
-                          f"payload {cfg.gravity_payload[0]:.2f} kg).")
+                          f"payload {cfg.gravity_payload[0]:.2f} kg, "
+                          f"confirmed after {result.waited_sec:.2f}s).")
         except Exception as exc:
             try:
                 self._sdk.switch_trajectory_torque(False)
@@ -567,9 +568,13 @@ class Gen2Controller:
                     self._stop_event.wait(RECONNECT_INTERVAL_SEC)
                 continue
             start = time.perf_counter()
+            enabling_before = self._mode is Mode.ENABLING
             self.step()
             elapsed = time.perf_counter() - start
-            if elapsed > 2 * dt:
+            # A tick overlapping the enable sequence just waited on the SDK
+            # lock enable was holding -- not a real overrun.
+            enabling = enabling_before or self._mode is Mode.ENABLING
+            if elapsed > 2 * dt and not enabling:
                 self._log_throttled(
                     "warn", "overrun",
                     f"Control tick took {elapsed * 1000:.1f} ms (target "
@@ -663,7 +668,8 @@ class Gen2Controller:
 
         status = "FAILED: unknown"
         try:
-            self._log.info(f"Moving to joint angles (deg): {[round(t, 1) for t in target]}")
+            self._log.info("Moving to joint angles (rad): "
+                           f"{[round(math.radians(t), 3) for t in target]}")
             with self._sdk_lock:
                 self._sdk.erase_all_trajectories()
                 self._sdk.set_angular_control()
@@ -687,9 +693,10 @@ class Gen2Controller:
                 elif now - ref_time > MOVE_STALL_SEC:
                     status = "ABORTED"
                     self._log.warn(
-                        f"Joint move stalled (no joint moved >{MOVE_STALL_DEG} deg in "
-                        f"{MOVE_STALL_SEC}s); remaining error (deg): "
-                        f"{[round(e, 1) for e in err(pos)]}")
+                        "Joint move stalled (no joint moved "
+                        f">{math.radians(MOVE_STALL_DEG):.3f} rad in {MOVE_STALL_SEC}s); "
+                        "remaining error (rad): "
+                        f"{[round(math.radians(e), 3) for e in err(pos)]}")
                     break
                 if now > deadline:
                     status = "TIMEOUT"

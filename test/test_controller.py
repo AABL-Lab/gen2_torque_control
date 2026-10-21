@@ -44,23 +44,53 @@ def test_enable_sequence_order():
     # configuration before the switch, zero frames before the switch,
     # firmware-side inactivity fallback to position mode
     switch = seq.index("switch_trajectory_torque(True)")
-    for name in ("set_torque_control_type", "set_torque_safety_factor",
-                 "set_torque_inactivity_type(0)", "set_gravity_payload"):
+    for name in ("set_torque_safety_factor", "set_gravity_payload"):
         assert seq.index(name) < switch
     assert "send_angular_torque_command" in seq[:switch]
     assert "get_trajectory_torque_mode" in seq[switch:]
-    # default gravity_type="unchanged" never overwrites the robot's stored model
+    # Defaults match kinova-ros: neither of these is ever called...
+    assert "set_torque_control_type" not in seq
+    assert not any(c.startswith("set_torque_inactivity_type") for c in seq)
+    # ...and gravity_type="unchanged" never overwrites the robot's stored model
     assert "set_gravity_type" not in seq
     assert "set_gravity_optimal_z_param" not in seq
 
 
+def test_enable_calls_optional_setup_when_configured():
+    ctrl, sdk, _, _, _ = make(torque_control_type="direct", torque_inactivity_type=0)
+    assert ctrl.enable()[0]
+    switch = sdk.calls.index("switch_trajectory_torque(True)")
+    assert sdk.calls.index("set_torque_control_type") < switch
+    assert sdk.calls.index("set_torque_inactivity_type(0)") < switch
+
+
+def test_enable_waits_for_slow_torque_mode_report():
+    ctrl, sdk, _, _, _ = make(torque_mode_confirm_sec=1.0)
+    original = sdk.get_trajectory_torque_mode
+    polls = {"n": 0}
+
+    def slow_mode():
+        polls["n"] += 1
+        mode = original()
+        return mode if polls["n"] > 5 else 0  # reports torque mode on the 6th poll
+    sdk.get_trajectory_torque_mode = slow_mode
+    ok, msg = ctrl.enable()
+    assert ok and ctrl.enabled, msg
+
+
 def test_enable_fails_if_arm_never_reports_torque_mode():
-    ctrl, sdk, status, _, _ = make()
+    ctrl, sdk, status, _, _ = make(torque_mode_confirm_sec=0.05)
     sdk.refuse_torque_mode = True
-    ok, _ = ctrl.enable()
+    ok, msg = ctrl.enable()
     assert not ok and not ctrl.enabled
     assert sdk.calls[-1] == "switch_trajectory_torque(False)"
     assert status[-1] is False
+    assert "values seen: 0 @" in msg
+
+
+def test_rejects_bad_inactivity_type():
+    with pytest.raises(ValueError):
+        ControllerConfig(torque_inactivity_type=2).validate()
 
 
 def test_torques_clamped_per_joint():

@@ -44,13 +44,16 @@ the Gen3 through `gen3_torque_control`.
   - `unchanged` sets only the payload and never overwrites the robot's stored gravity model.
   - `optimal` and `manual` need `gravity_params`, and are for experiments only.
   - Don't reuse poli2's `com_parameters`.
-- `torque_control_type`: `direct` (default), `impedance_angular` or `impedance_cartesian`.
-  - Always set explicitly on enable, so the firmware default never applies.
+- `torque_control_type`: `firmware_default` (default), `direct`, `impedance_angular` or `impedance_cartesian`.
+  - `firmware_default` never calls `SetTorqueControlType`, matching kinova-ros's known-working torque path.
+- `torque_inactivity_type`: what the firmware does if commands stop for 250 ms.
+  - `-1` (default): don't set it; Jaco2's own default is zero torque, i.e. a gravity-compensated hold.
+  - `0`: fall back to position mode. `1`: zero torque.
+- `torque_mode_confirm_sec`: 2.0. How long enable waits for the arm to report torque mode before giving up.
 - `torque_safety_factor` (0..1): a velocity threshold above which the firmware drops back to position mode itself.
   - The node notices, and publishes `DISABLED`.
 - `torque_limit_nm`: `[40, 80, 40, 40, 20, 20, 20]` (URDF effort limits).
 - `cmd_timeout_sec`: 0.2. Stale commands disable torque mode.
-  - The firmware's own 250 ms fallback to position mode is armed as a backstop (`SetTorqueInactivityType(0)`).
 - `velocity_scale`: 2.0. kinova-ros says firmware velocities read at half speed.
   - **Unverified on this arm.**
 
@@ -98,6 +101,7 @@ the Gen3 through `gen3_torque_control`.
    - Move it by hand to a bent pose. It should feel light and stay put.
    - Sagging means `gravity_payload` mass is too low; rising means it's too high.
    - Gravity torque is about zero at candle, so a wrong model shows up as slow drift there rather than a lurch.
+   - If enable fails with "the arm never reported torque mode", see [If enable fails](#if-enable-fails).
 4. **Stop the publisher.** Within 0.2 s, status → `DISABLED` and the arm holds in position mode.
 5. **Pull USB while enabled.** Status → `DISABLED`; after 5 s a "still unable to reach the arm" error.
 6. **`move_to_joint_angles` to a nearby pose.** Check continuous joints (1, 3, 5, 7) take the short way.
@@ -105,10 +109,32 @@ the Gen3 through `gen3_torque_control`.
    - Command +1 N·m on one joint: does `effort` go positive?
    - Compare `velocity` with d(position)/dt to confirm `velocity_scale`.
 
+## If enable fails
+
+`tools/torque_switch_probe.py` runs the position → torque switch four ways and reports which ones the arm accepts:
+
+| Variant | Setup before the switch |
+|---|---|
+| A | safety factor + payload (kinova-ros's sequence; the bridge's default) |
+| B | A + `SetTorqueControlType(DIRECTTORQUE)` |
+| C | A + `SetTorqueInactivityType(0)` |
+| D | A + both |
+
+1. With the bridge running: move to candle and run `zero_torque_sensors` (step 2 above).
+2. Stop the bridge. The SDK allows one USB session at a time.
+3. Stand by the arm, then run:
+   ```
+   python3 ~/sandbox/src/gen2_torque_control/tools/torque_switch_probe.py
+   ```
+   - It refuses to run unless the arm is at candle.
+   - Each variant streams zero torques, waits up to 3 s for torque mode, then returns to position mode.
+   - `--variants A,C` runs a subset.
+4. The summary table shows which variants reached torque mode and how fast.
+
 ## Tests
 
 ```
-python3 -m pytest test/test_controller.py test/test_kinova_sdk_layout.py
+python3 -m pytest test/test_controller.py test/test_kinova_sdk_layout.py test/test_lib_lookup.py test/test_torque_switch.py
 ```
 
 These run against a fake SDK, with no arm and no ROS graph. The layout test

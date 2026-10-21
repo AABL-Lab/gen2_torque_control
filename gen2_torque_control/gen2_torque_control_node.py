@@ -77,6 +77,8 @@ class Gen2TorqueControlNode(Node):
         self.declare_parameter("move_speed_deg_s", _DEFAULTS.move_speed_deg_s)
         self.declare_parameter("torque_safety_factor", _DEFAULTS.torque_safety_factor)
         self.declare_parameter("torque_control_type", _DEFAULTS.torque_control_type)
+        self.declare_parameter("torque_inactivity_type", _DEFAULTS.torque_inactivity_type)
+        self.declare_parameter("torque_mode_confirm_sec", _DEFAULTS.torque_mode_confirm_sec)
         self.declare_parameter("gravity_type", _DEFAULTS.gravity_type)
         # Empty double arrays can't be declared from a default; use a
         # one-element placeholder and treat [0.0] as "none".
@@ -100,6 +102,8 @@ class Gen2TorqueControlNode(Node):
             move_speed_deg_s=list(p("move_speed_deg_s")),
             torque_safety_factor=p("torque_safety_factor"),
             torque_control_type=p("torque_control_type"),
+            torque_inactivity_type=p("torque_inactivity_type"),
+            torque_mode_confirm_sec=p("torque_mode_confirm_sec"),
             gravity_type=p("gravity_type"),
             gravity_params=gravity_params,
             gravity_payload=list(p("gravity_payload")),
