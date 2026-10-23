@@ -30,6 +30,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from gen2_torque_control.kinova_sdk import (  # noqa: E402
+    ACTUATOR_ADDRESSES, PERIPHERAL_TYPE_NAMES,
     CLIENT_CONFIG_ROBOT_CONFIG_SELECT_OFFSET, CLIENT_CONFIG_TORQUE_SENSORS_ENABLE_OFFSET,
     ROBOT_CONFIG_SPHERICAL_7DOF_SERVICE, ROBOT_TYPE_NAMES, KinovaSdk, client_config_int,
     client_config_model, reexec_with_ld_library_path, resolve_lib_dir,
@@ -61,6 +62,19 @@ def report(sdk) -> int:
     print(f"  TorqueSensorsEnable:      {torque_enable}")
     print(f"  torque sensors status:    {status.TorqueSensorsStatus}")
     print(f"  joint angles (rad):       {[round(math.radians(p), 4) for p in pos]}")
+
+    inventory = sdk.get_peripheral_inventory()
+    print(f"  detected devices ({len(inventory)}):")
+    for p in sorted(inventory, key=lambda p: p.Address):
+        joint = (ACTUATOR_ADDRESSES.index(p.Address) + 1
+                 if p.Address in ACTUATOR_ADDRESSES else None)
+        print(f"    address {p.Address:3d}  {PERIPHERAL_TYPE_NAMES.get(p.Type, p.Type)!s:30s} "
+              f"code version {p.CodeVersion:#x}" + (f"  (joint {joint})" if joint else ""))
+    found = {p.Address for p in inventory}
+    missing = [i + 1 for i, a in enumerate(ACTUATOR_ADDRESSES) if a not in found]
+    if missing:
+        print(f"  !! no actuator detected for joint(s) {missing} "
+              f"(expected at address(es) {[ACTUATOR_ADDRESSES[j - 1] for j in missing]})")
     return config_select
 
 

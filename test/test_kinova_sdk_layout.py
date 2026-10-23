@@ -20,6 +20,7 @@ def test_struct_sizes_match_headers():
     assert ctypes.sizeof(k.KinovaDevice) == 60
     assert ctypes.sizeof(k.TrajectoryFIFO) == 12
     assert ctypes.sizeof(k.QuickStatus) == 14
+    assert ctypes.sizeof(k.PeripheralInfo) == 20
     assert k.QuickStatus.RobotType.offset == 11
     assert k.QuickStatus.TorqueSensorsStatus.offset == 13
 

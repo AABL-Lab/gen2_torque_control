@@ -136,6 +136,27 @@ class QuickStatus(ctypes.Structure):
     )]
 
 
+class PeripheralInfo(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_uint) for n in (
+        "Handle", "Type", "Port", "Address", "CodeVersion")]
+
+
+MAX_INVENTORY = 15
+PeripheralInventory = PeripheralInfo * MAX_INVENTORY
+
+# PERIPHERAL_TYPE (KinovaTypes.h)
+PERIPHERAL_TYPE_NAMES = {
+    0: "NONE", 1: "ANY", 2: "UNKNOWN",
+    100: "ACTUATOR_GENERIC", 101: "ACTUATOR_BIG_19NM", 102: "ACTUATOR_BIG_37NM",
+    103: "ACTUATOR_SMALL_7NM", 104: "ACTUATOR_K75_SINUS", 105: "ACTUATOR_K75PLUS_SINUS",
+    106: "ACTUATOR_K58_SINUS", 107: "ACTUATOR_A58_SINUS_AURIS",
+    108: "ACTUATOR_A75PLUS_SINUS_AURIS", 109: "ACTUATOR_A75_SINUS_AURIS",
+    200: "LINEAR_ACTUATOR_GENERIC", 201: "LINEAR_ACTUATOR_120N",
+    300: "JOYSTICK", 301: "VIRTUAL_JOYSTICK", 302: "KINOVA_JOYSTICK_3AXIS",
+    303: "UNIVERSAL_INTERFACE_V2", 400: "CAN_INTERFACE",
+}
+
+
 # ROBOT_TYPE (KinovaTypes.h)
 ROBOT_TYPE_NAMES = {
     0: "JACOV1_ASSISTIVE", 1: "MICO_6DOF_SERVICE", 2: "MICO_4DOF_SERVICE",
@@ -198,6 +219,7 @@ _SIGNATURES: dict[str, list] = {
     "GetClientConfigurations": [_P(ClientConfigurationsBuffer)],
     "GetQuickStatus": [_P(QuickStatus)],
     "SetRobotConfiguration": [_I],
+    "GetPeripheralInventory": [PeripheralInventory],
     "StartControlAPI": [],
     "StopControlAPI": [],
     "SetAngularControl": [],
@@ -383,6 +405,13 @@ class KinovaSdk:
     def get_client_model(self) -> str:
         """ClientConfigurations.Model, e.g. "j2s7s300" on a correctly set-up arm."""
         return client_config_model(self.get_client_configurations())
+
+    def get_peripheral_inventory(self) -> list[PeripheralInfo]:
+        """Devices the arm's base has detected on its bus (actuators, joystick...).
+        Empty slots have Type 0 (NONE)."""
+        inventory = PeripheralInventory()
+        self._call("GetPeripheralInventory", inventory)
+        return [p for p in inventory if p.Type != 0]
 
     def set_robot_configuration(self, config_id: int) -> None:
         """Writes the arm's stored robot configuration (ROBOT_CONFIG_*).
