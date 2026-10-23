@@ -36,6 +36,20 @@ def test_client_configurations_fields():
     assert k.client_config_model(raw) == "j2s7s300"
     assert k.client_config_int(raw, k.CLIENT_CONFIG_ROBOT_CONFIG_SELECT_OFFSET) == 8
     assert k.client_config_int(raw, k.CLIENT_CONFIG_TORQUE_SENSORS_ENABLE_OFFSET) == 1
+    # with_client_config_int changes exactly that field
+    changed = k.with_client_config_int(raw, k.CLIENT_CONFIG_ROBOT_CONFIG_SELECT_OFFSET, 4)
+    assert k.client_config_int(changed, k.CLIENT_CONFIG_ROBOT_CONFIG_SELECT_OFFSET) == 4
+    diff = [i for i, (a, b) in enumerate(zip(raw, changed)) if a != b]
+    off = k.CLIENT_CONFIG_ROBOT_CONFIG_SELECT_OFFSET
+    assert diff and all(off <= i < off + 4 for i in diff)
+    assert ctypes.sizeof(k.ClientConfigurationsByValue) == k.CLIENT_CONFIGURATIONS_SIZE
+
+
+def test_connected_actuator_count():
+    general = bytearray(k.GENERAL_INFORMATIONS_SIZE)
+    off = k.GENERAL_INFO_CONNECTED_ACTUATOR_COUNT_OFFSET
+    general[off:off + 2] = (7).to_bytes(2, "little")
+    assert k.connected_actuator_count(bytes(general)) == 7
 
 
 @pytest.mark.skipif(not HAVE_LIBS, reason="Kinova SDK .so not found")

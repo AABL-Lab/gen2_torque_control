@@ -6,34 +6,38 @@ The bridge needs the controller in its 7-DOF spherical configuration
 (SPHERICAL_7DOF_SERVICE). In "Generic Robot Mode" it doesn't report joint 7
 and has no JACO model for torque-mode gravity compensation.
 
+Every run (including report-only) first saves the arm's whole current
+ClientConfigurations to ~/gen2_client_config_backups/, as a restore point.
+
 Default is read-only: prints the arm model, robot type, stored
-RobotConfigSelect, torque-sensor flags and joint angles. Writing only
-happens with --set / --set-id, after a typed confirmation. The write
-(SetRobotConfiguration) is persistent and takes effect after the arm is
-power-cycled.
+RobotConfigSelect, torque-sensor flags, actuator count, detected devices and
+joint angles. Writes need a typed confirmation and are persistent (stored on
+the arm); power-cycle the arm afterwards:
+
+  --set spherical_7dof        SetRobotConfiguration(8), after StartControlAPI
+  --set-id N                  SetRobotConfiguration(N), any ROBOT_CONFIG_* id
+  --write-config-select N     SetClientConfigurations with only RobotConfigSelect
+                              changed to N (everything else written back as read)
+  --restore-client-config F   SetClientConfigurations from a backup file
 
 Plain Python, no ROS. Stop gen2_torque_node first (one USB session at a
 time).
-
-Usage:
-    python3 set_robot_configuration.py                      # report only
-    python3 set_robot_configuration.py --set spherical_7dof # write config 8
-    python3 set_robot_configuration.py --set-id N           # write any ROBOT_CONFIG_* id
-                                                            # (e.g. to restore the old one)
 """
 
 import argparse
 import math
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from gen2_torque_control.kinova_sdk import (  # noqa: E402
-    ACTUATOR_ADDRESSES, PERIPHERAL_TYPE_NAMES,
-    CLIENT_CONFIG_ROBOT_CONFIG_SELECT_OFFSET, CLIENT_CONFIG_TORQUE_SENSORS_ENABLE_OFFSET,
-    ROBOT_CONFIG_SPHERICAL_7DOF_SERVICE, ROBOT_TYPE_NAMES, KinovaSdk, client_config_int,
-    client_config_model, reexec_with_ld_library_path, resolve_lib_dir,
+    ACTUATOR_ADDRESSES, CLIENT_CONFIG_ROBOT_CONFIG_SELECT_OFFSET,
+    CLIENT_CONFIG_TORQUE_SENSORS_ENABLE_OFFSET, CLIENT_CONFIGURATIONS_SIZE,
+    PERIPHERAL_TYPE_NAMES, ROBOT_CONFIG_SPHERICAL_7DOF_SERVICE, ROBOT_TYPE_NAMES,
+    KinovaSdk, client_config_int, client_config_model, connected_actuator_count,
+    reexec_with_ld_library_path, resolve_lib_dir, with_client_config_int,
 )
 
 # ROBOT_CONFIG_* ids (KinovaTypes.h). 4 is listed twice there
@@ -45,11 +49,13 @@ ROBOT_CONFIG_NAMES = {
     7: "SPHERICAL_6DOF_SERVICE", 8: "SPHERICAL_7DOF_SERVICE", 255: "ERROR",
 }
 NAMED_CONFIGS = {"spherical_7dof": ROBOT_CONFIG_SPHERICAL_7DOF_SERVICE}
+BACKUP_DIR = os.path.expanduser("~/gen2_client_config_backups")
 
 
-def report(sdk) -> int:
-    """Print the arm's current configuration; return its RobotConfigSelect."""
+def report(sdk) -> bytes:
+    """Print the arm's current configuration; return its raw ClientConfigurations."""
     cfg = sdk.get_client_configurations()
+    general = sdk.get_general_informations()
     status = sdk.get_quick_status()
     config_select = client_config_int(cfg, CLIENT_CONFIG_ROBOT_CONFIG_SELECT_OFFSET)
     torque_enable = client_config_int(cfg, CLIENT_CONFIG_TORQUE_SENSORS_ENABLE_OFFSET)
@@ -61,6 +67,7 @@ def report(sdk) -> int:
           f"{ROBOT_CONFIG_NAMES.get(config_select, '?')} ({config_select})")
     print(f"  TorqueSensorsEnable:      {torque_enable}")
     print(f"  torque sensors status:    {status.TorqueSensorsStatus}")
+    print(f"  ConnectedActuatorCount:   {connected_actuator_count(general)}")
     print(f"  joint angles (rad):       {[round(math.radians(p), 4) for p in pos]}")
 
     inventory = sdk.get_peripheral_inventory()
@@ -75,7 +82,22 @@ def report(sdk) -> int:
     if missing:
         print(f"  !! no actuator detected for joint(s) {missing} "
               f"(expected at address(es) {[ACTUATOR_ADDRESSES[j - 1] for j in missing]})")
-    return config_select
+    return cfg
+
+
+def backup(serial: str, cfg: bytes) -> str:
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    path = os.path.join(BACKUP_DIR, f"{serial}_{time.strftime('%Y%m%d-%H%M%S')}.bin")
+    with open(path, "wb") as f:
+        f.write(cfg)
+    return path
+
+
+def confirm(action: str) -> None:
+    print(f"\nAbout to {action}.")
+    print("This is stored on the arm.")
+    if input("Type 'yes' to write: ").strip().lower() != "yes":
+        sys.exit("Not written.")
 
 
 def main() -> None:
@@ -84,9 +106,19 @@ def main() -> None:
     group = ap.add_mutually_exclusive_group()
     group.add_argument("--set", choices=sorted(NAMED_CONFIGS))
     group.add_argument("--set-id", type=int, choices=sorted(ROBOT_CONFIG_NAMES))
+    group.add_argument("--write-config-select", type=int, choices=sorted(ROBOT_CONFIG_NAMES))
+    group.add_argument("--restore-client-config", metavar="FILE")
     ap.add_argument("--lib-dir", default="")
     args = ap.parse_args()
-    target = NAMED_CONFIGS[args.set] if args.set else args.set_id
+    robot_config = NAMED_CONFIGS[args.set] if args.set else args.set_id
+
+    restore = None
+    if args.restore_client_config:
+        with open(args.restore_client_config, "rb") as f:
+            restore = f.read()
+        if len(restore) != CLIENT_CONFIGURATIONS_SIZE:
+            sys.exit(f"{args.restore_client_config} is {len(restore)} bytes, expected "
+                     f"{CLIENT_CONFIGURATIONS_SIZE} -- not a ClientConfigurations backup.")
 
     lib_dir = resolve_lib_dir(args.lib_dir)
     reexec_with_ld_library_path(lib_dir)
@@ -98,25 +130,38 @@ def main() -> None:
         if not devices:
             sys.exit("No Kinova arm found on USB.")
         sdk.set_active_device(devices[0])
-        sdk.get_general_informations()
         print(f"Arm {devices[0].serial}:")
-        before = report(sdk)
-        if target is None:
-            print("\nRead-only. Pass --set spherical_7dof to change it.")
-            return
+        cfg = report(sdk)
+        print(f"  backup of this configuration: {backup(devices[0].serial, cfg)}")
 
+        writing = (robot_config is not None or args.write_config_select is not None
+                   or restore is not None)
+        if not writing:
+            print("\nRead-only. See --help for the write options.")
+            return
         if sdk.get_trajectory_torque_mode() == 1:
             sys.exit("\nThe arm is in torque mode -- stop the bridge first. Not writing.")
-        name = ROBOT_CONFIG_NAMES[target]
-        print(f"\nAbout to write RobotConfigSelect = {name} ({target}).")
-        print(f"This is stored on the arm. To undo later: --set-id {before}")
-        if input("Type 'yes' to write: ").strip().lower() != "yes":
-            sys.exit("Not written.")
-        sdk.set_robot_configuration(target)
+
+        # kinova-ros starts the control API before sending any command.
+        sdk.start_control_api()
+        if robot_config is not None:
+            confirm(f"call SetRobotConfiguration({robot_config}) "
+                    f"[{ROBOT_CONFIG_NAMES[robot_config]}]")
+            sdk.set_robot_configuration(robot_config)
+        elif args.write_config_select is not None:
+            n = args.write_config_select
+            confirm(f"write ClientConfigurations with RobotConfigSelect = "
+                    f"{ROBOT_CONFIG_NAMES[n]} ({n}), all other fields unchanged")
+            sdk.set_client_configurations(
+                with_client_config_int(cfg, CLIENT_CONFIG_ROBOT_CONFIG_SELECT_OFFSET, n))
+        else:
+            confirm(f"write ClientConfigurations from {args.restore_client_config}")
+            sdk.set_client_configurations(restore)
+
         print("\nWritten. Configuration now reads:")
         report(sdk)
-        print("\nPower-cycle the arm (off, wait ~10 s, on), then relaunch the bridge and "
-              "check its 'robot type' log line and joint 7.")
+        print("\nPower-cycle the arm (off, wait ~10 s, on), then rerun this report and "
+              "check the robot type and joint 7.")
     finally:
         sdk.close_api()
 

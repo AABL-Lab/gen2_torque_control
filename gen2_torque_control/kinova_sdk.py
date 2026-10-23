@@ -179,6 +179,14 @@ CLIENT_CONFIG_TORQUE_SENSORS_ENABLE_OFFSET = 1692  # int
 ROBOT_CONFIG_SPHERICAL_7DOF_SERVICE = 8
 GeneralInformationsBuffer = ctypes.c_ubyte * GENERAL_INFORMATIONS_SIZE
 ClientConfigurationsBuffer = ctypes.c_ubyte * CLIENT_CONFIGURATIONS_SIZE
+GENERAL_INFO_CONNECTED_ACTUATOR_COUNT_OFFSET = 88  # unsigned short
+
+
+class ClientConfigurationsByValue(ctypes.Structure):
+    """SetClientConfigurations takes the struct by value."""
+    _fields_ = [("raw", ClientConfigurationsBuffer)]
+
+
 API_VERSION_COUNT = 3
 
 
@@ -219,6 +227,7 @@ _SIGNATURES: dict[str, list] = {
     "GetClientConfigurations": [_P(ClientConfigurationsBuffer)],
     "GetQuickStatus": [_P(QuickStatus)],
     "SetRobotConfiguration": [_I],
+    "SetClientConfigurations": [ClientConfigurationsByValue],
     "GetPeripheralInventory": [PeripheralInventory],
     "StartControlAPI": [],
     "StopControlAPI": [],
@@ -317,6 +326,18 @@ def client_config_int(raw: bytes, offset: int) -> int:
     return int.from_bytes(raw[offset:offset + 4], "little", signed=True)
 
 
+def with_client_config_int(raw: bytes, offset: int, value: int) -> bytes:
+    """Copy of raw with one int field replaced."""
+    out = bytearray(raw)
+    out[offset:offset + 4] = int(value).to_bytes(4, "little", signed=True)
+    return bytes(out)
+
+
+def connected_actuator_count(general_info: bytes) -> int:
+    off = GENERAL_INFO_CONNECTED_ACTUATOR_COUNT_OFFSET
+    return int.from_bytes(general_info[off:off + 2], "little")
+
+
 def reexec_with_ld_library_path(lib_dir: str) -> None:
     """For standalone tools: the SDK's command layer dlopen()s its comm layer
     by bare file name, which only searches LD_LIBRARY_PATH as set at process
@@ -412,6 +433,15 @@ class KinovaSdk:
         inventory = PeripheralInventory()
         self._call("GetPeripheralInventory", inventory)
         return [p for p in inventory if p.Type != 0]
+
+    def set_client_configurations(self, raw: bytes) -> None:
+        """Writes the arm's whole stored ClientConfigurations (persistent).
+        raw must be a full struct as returned by get_client_configurations."""
+        if len(raw) != CLIENT_CONFIGURATIONS_SIZE:
+            raise ValueError(f"ClientConfigurations must be {CLIENT_CONFIGURATIONS_SIZE} bytes")
+        config = ClientConfigurationsByValue()
+        ctypes.memmove(config.raw, raw, CLIENT_CONFIGURATIONS_SIZE)
+        self._call("SetClientConfigurations", config)
 
     def set_robot_configuration(self, config_id: int) -> None:
         """Writes the arm's stored robot configuration (ROBOT_CONFIG_*).
