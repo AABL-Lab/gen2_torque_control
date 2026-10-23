@@ -63,6 +63,21 @@ ACTUATOR_ADDRESSES = (16, 17, 18, 19, 20, 21, 25)
 
 USB_COMMAND_LIBRARY = "USBCommandLayerUbuntu.so"
 USB_COMM_LIBRARY = "USBCommLayerUbuntu.so"
+# (comm layer, command layer) file names. The first pair is kinova-ros's
+# copy (API 5.2.0, bundled in lib/); the second is Kinova's own SDK 1.5.1
+# KinovaAPI-6.1.0 .deb, which has identical struct layouts.
+LIBRARY_NAME_PAIRS = (
+    (USB_COMM_LIBRARY, USB_COMMAND_LIBRARY),
+    ("Kinova.API.CommLayerUbuntu.so", "Kinova.API.USBCommandLayerUbuntu.so"),
+)
+
+
+def library_names_in(lib_dir: str) -> Optional[tuple[str, str]]:
+    """The (comm, command) pair present in lib_dir, or None."""
+    for pair in LIBRARY_NAME_PAIRS:
+        if all(os.path.isfile(os.path.join(lib_dir, n)) for n in pair):
+            return pair
+    return None
 
 
 class AngularInfo(ctypes.Structure):
@@ -298,14 +313,13 @@ def candidate_lib_dirs(explicit: str = "") -> list[str]:
 
 
 def resolve_lib_dir(explicit: str = "") -> str:
-    """First candidate directory that holds both SDK libraries."""
+    """First candidate directory that holds a complete SDK library pair."""
     tried = candidate_lib_dirs(explicit)
     for d in tried:
-        if all(os.path.isfile(os.path.join(d, n))
-               for n in (USB_COMM_LIBRARY, USB_COMMAND_LIBRARY)):
+        if library_names_in(d):
             return d
     raise KinovaSdkLoadError(
-        f"Kinova SDK ({USB_COMMAND_LIBRARY}, {USB_COMM_LIBRARY}) not found in any of: "
+        f"Kinova SDK (any of {list(LIBRARY_NAME_PAIRS)}) not found in any of: "
         f"{tried}. Rebuild gen2_torque_control (it installs its own copy), or set "
         f"kinova_lib_dir / ${LIB_DIR_ENV}.")
 
@@ -379,9 +393,10 @@ class KinovaSdk:
         # dlopen()s the comm layer itself by bare file name, so lib_dir must
         # be on LD_LIBRARY_PATH from process start (the launch file sets it).
         mode = ctypes.RTLD_GLOBAL
+        comm_name, command_name = library_names_in(self.lib_dir)
         try:
-            self._comm = ctypes.CDLL(os.path.join(self.lib_dir, USB_COMM_LIBRARY), mode=mode)
-            self._lib = ctypes.CDLL(os.path.join(self.lib_dir, USB_COMMAND_LIBRARY), mode=mode)
+            self._comm = ctypes.CDLL(os.path.join(self.lib_dir, comm_name), mode=mode)
+            self._lib = ctypes.CDLL(os.path.join(self.lib_dir, command_name), mode=mode)
         except OSError as exc:
             raise KinovaSdkLoadError(f"Could not load the Kinova SDK from {self.lib_dir}: {exc}")
         self._fn = {}

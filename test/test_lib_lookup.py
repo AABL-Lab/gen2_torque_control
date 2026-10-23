@@ -48,6 +48,15 @@ def test_skips_dirs_missing_a_library(tmp_path, monkeypatch, no_real_dirs):
     assert k.resolve_lib_dir() == full
 
 
+def test_accepts_kinova_sdk_deb_names(tmp_path, monkeypatch, no_real_dirs):
+    d = tmp_path / "api610"
+    d.mkdir()
+    for n in k.LIBRARY_NAME_PAIRS[1]:
+        (d / n).write_bytes(b"")
+    assert k.resolve_lib_dir(str(d)) == str(d)
+    assert k.library_names_in(str(d)) == k.LIBRARY_NAME_PAIRS[1]
+
+
 def test_missing_everywhere_lists_paths(tmp_path, no_real_dirs):
     with pytest.raises(k.KinovaSdkLoadError) as exc:
         k.resolve_lib_dir(str(tmp_path / "nope"))
