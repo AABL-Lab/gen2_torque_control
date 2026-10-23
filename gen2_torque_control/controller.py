@@ -62,6 +62,17 @@ MOVE_STALL_SEC = 1.0
 # 180 deg, arm pointing straight up), per the kinova-ros README.
 CANDLE_DEG = 180.0
 CANDLE_TOLERANCE_DEG = 5.0
+# 0-based joints the candle check looks at: joints 1-6. In the candle pose
+# joint 7's axis is vertical, parallel to gravity, so its angle changes no
+# joint's gravity torque and doesn't matter for zeroing.
+CANDLE_CHECK_JOINTS = (0, 1, 2, 3, 4, 5)
+
+
+def candle_pose_violations(pos_deg, joints=CANDLE_CHECK_JOINTS) -> list[int]:
+    """1-based joints (among `joints`) more than CANDLE_TOLERANCE_DEG from candle."""
+    return [i + 1 for i in joints
+            if i < len(pos_deg) and abs(wrap_deg(pos_deg[i] - CANDLE_DEG)) > CANDLE_TOLERANCE_DEG]
+
 
 # A joint whose position, velocity and effort all read exactly 0.0 for this
 # many consecutive ticks (0.2 s at 100 Hz) isn't being reported by the SDK --
@@ -121,6 +132,9 @@ class ControllerConfig:
     serial_number: str = ""
     # 0-based indices of the continuous joints (j2s7s300: joints 1, 3, 5, 7).
     continuous_joints: list[int] = field(default_factory=lambda: [0, 2, 4, 6])
+    # 0-based joints zero_torque_sensors requires at candle (see
+    # CANDLE_CHECK_JOINTS for why joint 7 is left out).
+    candle_check_joints: list[int] = field(default_factory=lambda: list(CANDLE_CHECK_JOINTS))
     # Every Nth control tick: check the firmware is still in torque mode /
     # read the firmware's gravity-torque estimate.
     mode_check_every: int = 10
@@ -385,11 +399,11 @@ class Gen2Controller:
             pos = self._last_position_deg
         if pos is None:
             return False, "No joint feedback yet."
-        off = [i + 1 for i, p in enumerate(pos)
-               if abs(wrap_deg(p - CANDLE_DEG)) > CANDLE_TOLERANCE_DEG]
+        off = candle_pose_violations(pos, self._cfg.candle_check_joints)
         if off:
+            checked = [j + 1 for j in self._cfg.candle_check_joints]
             return False, (
-                f"Not in the candle pose (every joint at pi rad +- "
+                f"Not in the candle pose (joints {checked} at pi rad +- "
                 f"{math.radians(CANDLE_TOLERANCE_DEG):.2f} rad); joints {off} are out. "
                 "Not zeroing.")
 

@@ -85,6 +85,7 @@ class Gen2TorqueControlNode(Node):
         self.declare_parameter("gravity_params", [0.0])
         self.declare_parameter("gravity_payload", _DEFAULTS.gravity_payload)
         self.declare_parameter("continuous_joints", _DEFAULTS.continuous_joints)
+        self.declare_parameter("candle_check_joints", _DEFAULTS.candle_check_joints)
         self.declare_parameter("velocity_scale", _DEFAULTS.velocity_scale)
 
         p = lambda name: self.get_parameter(name).value  # noqa: E731
@@ -109,6 +110,7 @@ class Gen2TorqueControlNode(Node):
             gravity_payload=list(p("gravity_payload")),
             serial_number=p("serial_number"),
             continuous_joints=list(p("continuous_joints")),
+            candle_check_joints=list(p("candle_check_joints")),
             velocity_scale=p("velocity_scale"),
         )
         prefix = p("joint_prefix")

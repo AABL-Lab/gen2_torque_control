@@ -27,7 +27,9 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from gen2_torque_control.controller import CANDLE_DEG, CANDLE_TOLERANCE_DEG, wrap_deg  # noqa: E402
+from gen2_torque_control.controller import (  # noqa: E402
+    CANDLE_CHECK_JOINTS, CANDLE_TOLERANCE_DEG, candle_pose_violations,
+)
 from gen2_torque_control.kinova_sdk import (  # noqa: E402
     ROBOT_TYPE_NAMES, KinovaSdk, reexec_with_ld_library_path, resolve_lib_dir,
 )
@@ -73,11 +75,11 @@ def main() -> None:
         sdk.start_control_api()
 
         pos = sdk.get_angular_position()[:N_JOINTS]
-        off = [i + 1 for i, p in enumerate(pos)
-               if abs(wrap_deg(p - CANDLE_DEG)) > CANDLE_TOLERANCE_DEG]
+        off = candle_pose_violations(pos, CANDLE_CHECK_JOINTS)
         if off:
             sys.exit(f"Not in the candle pose: joints {off} are more than "
-                     f"{math.radians(CANDLE_TOLERANCE_DEG):.2f} rad from pi. "
+                     f"{math.radians(CANDLE_TOLERANCE_DEG):.2f} rad from pi "
+                     "(joint 7 isn't checked). "
                      f"Positions (rad): {[round(math.radians(p), 3) for p in pos]}")
 
         print(f"Arm {devices[0].serial} at candle. Running variants {names}; "

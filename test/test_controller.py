@@ -210,11 +210,12 @@ def test_move_unwraps_continuous_joints_and_succeeds():
 
 def test_zero_torque_requires_candle_pose():
     ctrl, sdk, _, _, _ = make()
-    sdk.position = [180.0] * 6 + [100.0]
+    sdk.position = [180.0] * 5 + [100.0, 180.0]
     ctrl.step()
     ok, msg = ctrl.zero_torque_sensors()
-    assert not ok and "[7]" in msg
-    sdk.position = [180.0, 182.0, 179.0, -180.0, 540.0, 180.0, 180.0]
+    assert not ok and "[6]" in msg
+    # joint 7 (vertical axis at candle) may be anywhere
+    sdk.position = [180.0, 182.0, 179.0, -180.0, 540.0, 180.0, 37.0]
     ctrl.step()
     ok, _ = ctrl.zero_torque_sensors()
     assert ok
