@@ -151,6 +151,11 @@ SPHERICAL_7DOF_SERVICE = 8
 GENERAL_INFORMATIONS_SIZE = 920
 CLIENT_CONFIGURATIONS_SIZE = 2480
 CLIENT_CONFIG_MODEL_OFFSET = 80
+CLIENT_CONFIG_ROBOT_CONFIG_SELECT_OFFSET = 1688   # int
+CLIENT_CONFIG_TORQUE_SENSORS_ENABLE_OFFSET = 1692  # int
+
+# SetRobotConfiguration IDs (KinovaTypes.h ROBOT_CONFIG_*).
+ROBOT_CONFIG_SPHERICAL_7DOF_SERVICE = 8
 GeneralInformationsBuffer = ctypes.c_ubyte * GENERAL_INFORMATIONS_SIZE
 ClientConfigurationsBuffer = ctypes.c_ubyte * CLIENT_CONFIGURATIONS_SIZE
 API_VERSION_COUNT = 3
@@ -192,6 +197,7 @@ _SIGNATURES: dict[str, list] = {
     "GetGeneralInformations": [_P(GeneralInformationsBuffer)],
     "GetClientConfigurations": [_P(ClientConfigurationsBuffer)],
     "GetQuickStatus": [_P(QuickStatus)],
+    "SetRobotConfiguration": [_I],
     "StartControlAPI": [],
     "StopControlAPI": [],
     "SetAngularControl": [],
@@ -280,6 +286,28 @@ def default_lib_dir() -> str:
         return candidate_lib_dirs()[0]
 
 
+def client_config_model(raw: bytes) -> str:
+    field = raw[CLIENT_CONFIG_MODEL_OFFSET:CLIENT_CONFIG_MODEL_OFFSET + SERIAL_LENGTH]
+    return field.split(b"\x00", 1)[0].decode(errors="replace").strip()
+
+
+def client_config_int(raw: bytes, offset: int) -> int:
+    return int.from_bytes(raw[offset:offset + 4], "little", signed=True)
+
+
+def reexec_with_ld_library_path(lib_dir: str) -> None:
+    """For standalone tools: the SDK's command layer dlopen()s its comm layer
+    by bare file name, which only searches LD_LIBRARY_PATH as set at process
+    start -- so re-exec the current script once with lib_dir on it (what
+    gen2_torque_control.launch.py does for the node)."""
+    import sys
+    current = os.environ.get("LD_LIBRARY_PATH", "")
+    if lib_dir in current.split(os.pathsep):
+        return
+    env = dict(os.environ, LD_LIBRARY_PATH=os.pathsep.join(p for p in (lib_dir, current) if p))
+    os.execve(sys.executable, [sys.executable, *sys.argv], env)
+
+
 def _float_array(array_type, values: Sequence[float]):
     arr = array_type()
     if len(values) > len(arr):
@@ -347,12 +375,19 @@ class KinovaSdk:
         self._call("GetGeneralInformations", ctypes.byref(buf))
         return bytes(buf)
 
-    def get_client_model(self) -> str:
-        """ClientConfigurations.Model, e.g. "j2s7s300" on a correctly set-up arm."""
+    def get_client_configurations(self) -> bytes:
         buf = ClientConfigurationsBuffer()
         self._call("GetClientConfigurations", ctypes.byref(buf))
-        raw = bytes(buf[CLIENT_CONFIG_MODEL_OFFSET:CLIENT_CONFIG_MODEL_OFFSET + SERIAL_LENGTH])
-        return raw.split(b"\x00", 1)[0].decode(errors="replace").strip()
+        return bytes(buf)
+
+    def get_client_model(self) -> str:
+        """ClientConfigurations.Model, e.g. "j2s7s300" on a correctly set-up arm."""
+        return client_config_model(self.get_client_configurations())
+
+    def set_robot_configuration(self, config_id: int) -> None:
+        """Writes the arm's stored robot configuration (ROBOT_CONFIG_*).
+        Persistent; takes effect after the arm is power-cycled."""
+        self._call("SetRobotConfiguration", config_id)
 
     def get_quick_status(self) -> QuickStatus:
         status = QuickStatus()

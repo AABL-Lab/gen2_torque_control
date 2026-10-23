@@ -109,6 +109,22 @@ the Gen3 through `gen3_torque_control`.
    - Command +1 N·m on one joint: does `effort` go positive?
    - Compare `velocity` with d(position)/dt to confirm `velocity_scale`.
 
+## Arm configuration (robot type)
+
+The bridge needs the controller in its 7-DOF spherical configuration. The connect log line shows it:
+`robot type SPHERICAL_7DOF_SERVICE`.
+
+- In **Generic Robot Mode** the controller doesn't report joint 7 (the bridge flags it as silent and blocks enable). It also has no JACO model for torque-mode gravity compensation.
+- First try power-cycling the arm with every cable connected.
+- If it still says `GENERIC_ROBOT`, use `tools/set_robot_configuration.py` (plain Python; stop the bridge first):
+  ```
+  python3 ~/sandbox/src/gen2_torque_control/tools/set_robot_configuration.py                       # report only
+  python3 ~/sandbox/src/gen2_torque_control/tools/set_robot_configuration.py --set spherical_7dof  # write
+  ```
+  - Writing asks you to type `yes`, prints the `--set-id N` that restores the old value, and is stored on the arm.
+  - Power-cycle the arm afterwards, then check the bridge's robot-type line and joint 7.
+  - The report also shows `TorqueSensorsEnable`; torque mode needs the torque sensors on.
+
 ## If enable fails
 
 `tools/torque_switch_probe.py` runs the position → torque switch four ways and reports which ones the arm accepts:

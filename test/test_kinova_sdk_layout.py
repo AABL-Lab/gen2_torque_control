@@ -24,6 +24,19 @@ def test_struct_sizes_match_headers():
     assert k.QuickStatus.TorqueSensorsStatus.offset == 13
 
 
+def test_client_configurations_fields():
+    raw = bytearray(k.CLIENT_CONFIGURATIONS_SIZE)
+    raw[k.CLIENT_CONFIG_MODEL_OFFSET:k.CLIENT_CONFIG_MODEL_OFFSET + 8] = b"j2s7s300"
+    raw[k.CLIENT_CONFIG_ROBOT_CONFIG_SELECT_OFFSET:
+        k.CLIENT_CONFIG_ROBOT_CONFIG_SELECT_OFFSET + 4] = (8).to_bytes(4, "little")
+    raw[k.CLIENT_CONFIG_TORQUE_SENSORS_ENABLE_OFFSET:
+        k.CLIENT_CONFIG_TORQUE_SENSORS_ENABLE_OFFSET + 4] = (1).to_bytes(4, "little")
+    raw = bytes(raw)
+    assert k.client_config_model(raw) == "j2s7s300"
+    assert k.client_config_int(raw, k.CLIENT_CONFIG_ROBOT_CONFIG_SELECT_OFFSET) == 8
+    assert k.client_config_int(raw, k.CLIENT_CONFIG_TORQUE_SENSORS_ENABLE_OFFSET) == 1
+
+
 @pytest.mark.skipif(not HAVE_LIBS, reason="Kinova SDK .so not found")
 def test_all_symbols_resolve():
     sdk = k.KinovaSdk(LIB_DIR)

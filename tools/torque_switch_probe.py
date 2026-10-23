@@ -29,23 +29,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from gen2_torque_control.controller import CANDLE_DEG, CANDLE_TOLERANCE_DEG, wrap_deg  # noqa: E402
 from gen2_torque_control.kinova_sdk import (  # noqa: E402
-    ROBOT_TYPE_NAMES, KinovaSdk, resolve_lib_dir,
+    ROBOT_TYPE_NAMES, KinovaSdk, reexec_with_ld_library_path, resolve_lib_dir,
 )
 from gen2_torque_control.torque_switch import probe_variants, run_probe_variant  # noqa: E402
 
 N_JOINTS = 7
-
-
-def _ensure_ld_library_path(lib_dir: str) -> None:
-    """The SDK's command layer dlopen()s its comm layer by bare file name,
-    which only searches LD_LIBRARY_PATH as set at process start -- so
-    re-exec this script once with it set (what the bridge's launch file
-    does for the node)."""
-    current = os.environ.get("LD_LIBRARY_PATH", "")
-    if lib_dir in current.split(os.pathsep):
-        return
-    env = dict(os.environ, LD_LIBRARY_PATH=os.pathsep.join(p for p in (lib_dir, current) if p))
-    os.execve(sys.executable, [sys.executable, *sys.argv], env)
 
 
 def main() -> None:
@@ -66,7 +54,7 @@ def main() -> None:
         sys.exit(f"Unknown variants {unknown}; choose from {sorted(variants)}.")
 
     lib_dir = resolve_lib_dir(args.lib_dir)
-    _ensure_ld_library_path(lib_dir)
+    reexec_with_ld_library_path(lib_dir)
     sdk = KinovaSdk(lib_dir)
     # Same connect sequence as the bridge (controller._connect), which
     # mirrors kinova-ros's.
