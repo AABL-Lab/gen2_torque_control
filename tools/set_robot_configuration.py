@@ -37,6 +37,7 @@ from gen2_torque_control.kinova_sdk import (  # noqa: E402
     CLIENT_CONFIG_TORQUE_SENSORS_ENABLE_OFFSET, CLIENT_CONFIGURATIONS_SIZE,
     PERIPHERAL_TYPE_NAMES, ROBOT_CONFIG_SPHERICAL_7DOF_SERVICE, ROBOT_TYPE_NAMES,
     KinovaSdk, client_config_int, client_config_model, connected_actuator_count,
+    main_firmware_version,
     reexec_with_ld_library_path, resolve_lib_dir, with_client_config_int,
 )
 
@@ -68,6 +69,8 @@ def report(sdk) -> bytes:
     print(f"  TorqueSensorsEnable:      {torque_enable}")
     print(f"  torque sensors status:    {status.TorqueSensorsStatus}")
     print(f"  ConnectedActuatorCount:   {connected_actuator_count(general)}")
+    version, revision = main_firmware_version(general)
+    print(f"  main (base) firmware:     code version {version:#x}, revision {revision}")
     print(f"  joint angles (rad):       {[round(math.radians(p), 4) for p in pos]}")
 
     inventory = sdk.get_peripheral_inventory()

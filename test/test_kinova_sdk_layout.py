@@ -50,6 +50,9 @@ def test_connected_actuator_count():
     off = k.GENERAL_INFO_CONNECTED_ACTUATOR_COUNT_OFFSET
     general[off:off + 2] = (7).to_bytes(2, "little")
     assert k.connected_actuator_count(bytes(general)) == 7
+    general[72:76] = (0x60204).to_bytes(4, "little")
+    general[76:80] = (3).to_bytes(4, "little")
+    assert k.main_firmware_version(bytes(general)) == (0x60204, 3)
 
 
 @pytest.mark.skipif(not HAVE_LIBS, reason="Kinova SDK .so not found")

@@ -180,6 +180,8 @@ ROBOT_CONFIG_SPHERICAL_7DOF_SERVICE = 8
 GeneralInformationsBuffer = ctypes.c_ubyte * GENERAL_INFORMATIONS_SIZE
 ClientConfigurationsBuffer = ctypes.c_ubyte * CLIENT_CONFIGURATIONS_SIZE
 GENERAL_INFO_CONNECTED_ACTUATOR_COUNT_OFFSET = 88  # unsigned short
+GENERAL_INFO_CODE_VERSION_OFFSET = 72   # unsigned int, main (base) firmware version
+GENERAL_INFO_CODE_REVISION_OFFSET = 76  # unsigned int
 
 
 class ClientConfigurationsByValue(ctypes.Structure):
@@ -331,6 +333,13 @@ def with_client_config_int(raw: bytes, offset: int, value: int) -> bytes:
     out = bytearray(raw)
     out[offset:offset + 4] = int(value).to_bytes(4, "little", signed=True)
     return bytes(out)
+
+
+def main_firmware_version(general_info: bytes) -> tuple[int, int]:
+    """(CodeVersion, CodeRevision) of the base's main firmware."""
+    def u32(off):
+        return int.from_bytes(general_info[off:off + 4], "little")
+    return u32(GENERAL_INFO_CODE_VERSION_OFFSET), u32(GENERAL_INFO_CODE_REVISION_OFFSET)
 
 
 def connected_actuator_count(general_info: bytes) -> int:
