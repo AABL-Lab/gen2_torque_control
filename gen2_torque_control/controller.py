@@ -243,6 +243,7 @@ class Gen2Controller:
         self._disconnected_since: Optional[float] = None
         self._desired_torques = [0.0] * config.n_joints
         self._last_cmd_time: Optional[float] = None
+        self._enabled_at: Optional[float] = None
         self._cmd_stale_warned = False
         self._consecutive_sdk_errors = 0
         self._tick = 0
@@ -339,6 +340,7 @@ class Gen2Controller:
             if ok:
                 self._desired_torques = [0.0] * self._cfg.n_joints
                 self._last_cmd_time = time.perf_counter()  # grace period starts now
+                self._enabled_at = self._last_cmd_time
         if cancelled:
             self._restore_position_mode()
         self._cmd_stale_warned = False
@@ -687,9 +689,15 @@ class Gen2Controller:
         self._consecutive_sdk_errors = 0
 
         if firmware_mode is not None and firmware_mode != 1:
+            since = (time.perf_counter() - self._enabled_at
+                     if self._enabled_at is not None else float("nan"))
             self._force_disable(
-                "The arm left torque mode on its own (torque safety-factor velocity "
-                "threshold or the firmware's command-inactivity timeout)")
+                f"The arm left torque mode on its own {since:.2f}s after enable "
+                f"(GetTrajectoryTorqueMode = {firmware_mode}). Kinova's documented "
+                "causes: measured vs computed gravity torques too different (zero the "
+                "torque sensors at candle; check gravity_payload), the torque "
+                "safety-factor velocity threshold, or the firmware's command-"
+                "inactivity timeout")
             mode = Mode.IDLE
 
         self._update_silent_joints(pos, vel, eff)

@@ -15,7 +15,7 @@ a wrong gravity model can't make the arm move much.
 Stand by the arm while it runs.
 
 Usage:
-    python3 torque_switch_probe.py [--variants A,B,C,D] [--confirm-sec 3]
+    python3 torque_switch_probe.py [--variants A,B,C,D] [--confirm-sec 3] [--hold-sec 5]
         [--payload 0.93 0 0 0] [--safety-factor 1.0] [--lib-dir DIR]
 """
 
@@ -43,6 +43,9 @@ def main() -> None:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--variants", default="A,B,C,D")
     ap.add_argument("--confirm-sec", type=float, default=3.0)
+    ap.add_argument("--hold-sec", type=float, default=0.0,
+                    help="After reaching torque mode, keep it (streaming zeros) this long "
+                         "and record whether/when the arm drops out on its own.")
     ap.add_argument("--payload", type=float, nargs=4, default=[0.93, 0.0, 0.0, 0.0],
                     metavar=("KG", "X", "Y", "Z"))
     ap.add_argument("--safety-factor", type=float, default=1.0)
@@ -87,18 +90,24 @@ def main() -> None:
         rows = []
         for name in names:
             print(f"--- variant {name}: {variants[name]}")
-            result = run_probe_variant(sdk, variants[name], N_JOINTS, args.confirm_sec)
+            result = run_probe_variant(sdk, variants[name], N_JOINTS, args.confirm_sec,
+                                       hold_sec=args.hold_sec)
             print(f"    {'TORQUE MODE' if result.ok else 'no torque mode'} -- "
                   f"{result.describe()}")
             rows.append((name, result))
             time.sleep(1.0)
 
         print("\nSummary")
-        print(f"{'variant':8s} {'reached torque mode':20s} {'after':>8s}  values seen")
+        print(f"{'variant':8s} {'reached torque mode':20s} {'after':>8s} "
+              f"{'stayed until':>13s}  values seen (value @ s)")
         for name, r in rows:
             after = f"{r.waited_sec:.2f}s" if r.ok else "never"
-            seen = ", ".join(str(m) for _, m in r.modes_seen)
-            print(f"{name:8s} {('yes' if r.ok else 'no'):20s} {after:>8s}  {seen}")
+            if r.stayed_until_sec is None:
+                stayed = "-"
+            else:
+                stayed = f"{r.stayed_until_sec:.2f}s" + (" DROP" if r.dropped else "")
+            seen = ", ".join(f"{m} @ {t:.2f}" for t, m in r.modes_seen)
+            print(f"{name:8s} {('yes' if r.ok else 'no'):20s} {after:>8s} {stayed:>13s}  {seen}")
     finally:
         try:
             sdk.switch_trajectory_torque(False)

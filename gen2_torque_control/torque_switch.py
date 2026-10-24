@@ -55,6 +55,10 @@ class SwitchResult:
     # (seconds after the switch call, GetTrajectoryTorqueMode value), one
     # entry per change of value.
     modes_seen: list[tuple[float, int]] = field(default_factory=list)
+    # With hold_sec: seconds after the switch call that torque mode was
+    # last seen before it dropped (or the hold ended). None if never reached.
+    stayed_until_sec: Optional[float] = None
+    dropped: bool = False
 
     def describe(self) -> str:
         seen = ", ".join(f"{m} @ {t:.2f}s" for t, m in self.modes_seen) or "none"
@@ -112,12 +116,45 @@ def probe_variants(safety_factor: float, payload: Sequence[float]) -> dict[str, 
     }
 
 
+def hold_torque_mode(
+    sdk,
+    result: SwitchResult,
+    n_joints: int,
+    hold_sec: float,
+    period_sec: float = 0.01,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.perf_counter,
+) -> SwitchResult:
+    """After switch_and_confirm reached torque mode: keep streaming zeros and
+    polling for hold_sec, recording every mode change, to see whether (and
+    when) the arm drops out on its own. Stops early on a drop."""
+    zeros = [0.0] * n_joints
+    start = clock() - result.waited_sec   # same time base as modes_seen
+    end = clock() + hold_sec
+    result.stayed_until_sec = result.waited_sec
+    while clock() < end:
+        sleep(period_sec)
+        sdk.send_angular_torque_command(zeros)
+        mode = sdk.get_trajectory_torque_mode()
+        now = clock() - start
+        if result.modes_seen[-1][1] != mode:
+            result.modes_seen.append((now, mode))
+        if mode != TORQUE_MODE:
+            result.dropped = True
+            return result
+        result.stayed_until_sec = now
+    return result
+
+
 def run_probe_variant(sdk, setup: TorqueSetup, n_joints: int, confirm_sec: float,
-                      **switch_kwargs) -> SwitchResult:
-    """configure + switch_and_confirm, then always back to position mode --
-    including on an exception or Ctrl-C mid-variant."""
+                      hold_sec: float = 0.0, **switch_kwargs) -> SwitchResult:
+    """configure + switch_and_confirm (+ hold_torque_mode if hold_sec), then
+    always back to position mode -- including on an exception or Ctrl-C."""
     try:
         configure(sdk, setup)
-        return switch_and_confirm(sdk, n_joints, confirm_sec, **switch_kwargs)
+        result = switch_and_confirm(sdk, n_joints, confirm_sec, **switch_kwargs)
+        if result.ok and hold_sec > 0:
+            hold_torque_mode(sdk, result, n_joints, hold_sec, **switch_kwargs)
+        return result
     finally:
         sdk.switch_trajectory_torque(False)

@@ -122,6 +122,16 @@ def test_watchdog_disables_on_stale_commands():
     assert sdk.torque_mode == 0
 
 
+def test_drop_out_message_reports_mode_value_and_timing():
+    ctrl, sdk, _, _, _ = make(mode_check_every=1)
+    assert ctrl.enable()[0]
+    ctrl.set_torque_command([0.0] * 7)
+    sdk.torque_mode = 0
+    ctrl.step()
+    errors = [m for lvl, m in ctrl._log.lines if lvl == "error"]
+    assert any("GetTrajectoryTorqueMode = 0" in m and "after enable" in m for m in errors)
+
+
 def test_firmware_leaving_torque_mode_is_reported():
     ctrl, sdk, status, _, _ = make(mode_check_every=1)
     ctrl.enable()

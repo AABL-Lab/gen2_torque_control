@@ -55,3 +55,38 @@ def test_switch_records_mode_changes_and_times_out():
     assert not result.ok
     assert [m for _, m in result.modes_seen] == [0]  # one entry: the value never changed
     assert result.waited_sec > 0.5
+
+
+class FakeClock:
+    def __init__(self, step=0.01):
+        self.t, self.step = 0.0, step
+
+    def __call__(self):
+        self.t += self.step
+        return self.t
+
+
+def test_hold_records_drop_out():
+    sdk = FakeSdk()
+    polls = {"n": 0}
+    original = sdk.get_trajectory_torque_mode
+
+    def mode_then_drop():
+        polls["n"] += 1
+        return 0 if polls["n"] > 5 else original()   # in torque mode, then drops
+    sdk.get_trajectory_torque_mode = mode_then_drop
+    result = run_probe_variant(sdk, probe_variants(1.0, [0.93, 0, 0, 0])["A"], 7, 0.5,
+                               hold_sec=2.0, sleep=lambda s: None, clock=FakeClock())
+    assert result.ok and result.dropped
+    assert [m for _, m in result.modes_seen] == [1, 0]
+    assert result.stayed_until_sec is not None and result.stayed_until_sec < 1.0
+    assert sdk.calls[-1] == "switch_trajectory_torque(False)"
+
+
+def test_hold_without_drop_runs_full_hold():
+    sdk = FakeSdk()
+    result = run_probe_variant(sdk, probe_variants(1.0, [0.93, 0, 0, 0])["A"], 7, 0.5,
+                               hold_sec=0.5, sleep=lambda s: None, clock=FakeClock())
+    assert result.ok and not result.dropped
+    assert result.stayed_until_sec >= 0.4
+    assert sdk.torque_mode == 0
