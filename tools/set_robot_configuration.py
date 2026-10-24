@@ -19,6 +19,8 @@ the arm); power-cycle the arm afterwards:
   --write-config-select N     SetClientConfigurations with only RobotConfigSelect
                               changed to N (everything else written back as read)
   --restore-client-config F   SetClientConfigurations from a backup file
+  --torque-sensors on|off     SetClientConfigurations with only TorqueSensorsEnable
+                              changed (torque mode needs the torque sensors on)
 
 Plain Python, no ROS. Stop gen2_torque_node first (one USB session at a
 time).
@@ -111,6 +113,7 @@ def main() -> None:
     group.add_argument("--set-id", type=int, choices=sorted(ROBOT_CONFIG_NAMES))
     group.add_argument("--write-config-select", type=int, choices=sorted(ROBOT_CONFIG_NAMES))
     group.add_argument("--restore-client-config", metavar="FILE")
+    group.add_argument("--torque-sensors", choices=["on", "off"])
     ap.add_argument("--lib-dir", default="")
     args = ap.parse_args()
     robot_config = NAMED_CONFIGS[args.set] if args.set else args.set_id
@@ -138,7 +141,7 @@ def main() -> None:
         print(f"  backup of this configuration: {backup(devices[0].serial, cfg)}")
 
         writing = (robot_config is not None or args.write_config_select is not None
-                   or restore is not None)
+                   or restore is not None or args.torque_sensors is not None)
         if not writing:
             print("\nRead-only. See --help for the write options.")
             return
@@ -157,6 +160,12 @@ def main() -> None:
                     f"{ROBOT_CONFIG_NAMES[n]} ({n}), all other fields unchanged")
             sdk.set_client_configurations(
                 with_client_config_int(cfg, CLIENT_CONFIG_ROBOT_CONFIG_SELECT_OFFSET, n))
+        elif args.torque_sensors is not None:
+            value = 1 if args.torque_sensors == "on" else 0
+            confirm(f"write ClientConfigurations with TorqueSensorsEnable = {value}, "
+                    "all other fields unchanged")
+            sdk.set_client_configurations(
+                with_client_config_int(cfg, CLIENT_CONFIG_TORQUE_SENSORS_ENABLE_OFFSET, value))
         else:
             confirm(f"write ClientConfigurations from {args.restore_client_config}")
             sdk.set_client_configurations(restore)
