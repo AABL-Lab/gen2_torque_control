@@ -117,6 +117,11 @@ class Gen2TorqueControlNode(Node):
             ignore_silent_joints=[j for j in p("ignore_silent_joints") if j >= 0],
             velocity_scale=p("velocity_scale"),
         )
+        if config.ignore_silent_joints:
+            self.get_logger().warn(
+                "ignore_silent_joints: joint(s) "
+                f"{[j + 1 for j in config.ignore_silent_joints]} may report no data "
+                "without blocking torque enable.")
         prefix = p("joint_prefix")
         self._joint_names = [f"{prefix}_joint_{i + 1}" for i in range(config.n_joints)]
         lib_dir = p("kinova_lib_dir")
