@@ -135,6 +135,10 @@ class ControllerConfig:
     # 0-based joints zero_torque_sensors requires at candle (see
     # CANDLE_CHECK_JOINTS for why joint 7 is left out).
     candle_check_joints: list[int] = field(default_factory=lambda: list(CANDLE_CHECK_JOINTS))
+    # 0-based joints allowed to be silent (all-zero feedback) without
+    # blocking enable or forcing a disable -- e.g. [6] while the arm's
+    # generic mode doesn't report joint 7. Their torque is still commanded.
+    ignore_silent_joints: list[int] = field(default_factory=list)
     # Every Nth control tick: check the firmware is still in torque mode /
     # read the firmware's gravity-torque estimate.
     mode_check_every: int = 10
@@ -278,11 +282,17 @@ class Gen2Controller:
         self._on_move_status("IDLE")
         return ok
 
+    def request_stop(self) -> None:
+        """Ask the control loop (and any move) to stop, without waiting or
+        touching the SDK. Safe to call from any thread, e.g. an rclpy
+        on_shutdown callback; shutdown() then finishes the job."""
+        self._abort_move.set()
+        self._stop_event.set()
+
     def shutdown(self) -> None:
         """Stop the loop, restore position mode, close the SDK. Never blocks
         for long: every lock acquire and thread join is bounded."""
-        self._abort_move.set()
-        self._stop_event.set()
+        self.request_stop()
         if self._thread is not None:
             self._thread.join(timeout=3.0)
         with self._state_lock:
@@ -310,8 +320,9 @@ class Gen2Controller:
                 return False, f"Cannot enable while {self._mode.value}."
             if not self._connected:
                 return False, "Arm not connected."
-            if self._silent_joints:
-                joints = sorted(j + 1 for j in self._silent_joints)
+            blocking = self._silent_joints - set(self._cfg.ignore_silent_joints)
+            if blocking:
+                joints = sorted(j + 1 for j in blocking)
                 return False, (f"Joint(s) {joints} report no data (exactly 0 position, "
                                "velocity and effort) -- not enabling torque on an arm "
                                "whose joints can't all be read.")
@@ -700,6 +711,13 @@ class Gen2Controller:
                 self._zero_ticks[i] += 1
                 if self._zero_ticks[i] == SILENT_JOINT_TICKS:
                     self._silent_joints.add(i)
+                    if i in self._cfg.ignore_silent_joints:
+                        self._log.warn(
+                            f"Joint {i + 1} reports exactly 0 position, velocity and "
+                            "effort -- the arm isn't sending data for it. Ignored "
+                            "(ignore_silent_joints): torque is still commanded on it "
+                            "with its state unknown.")
+                        continue
                     self._log.error(
                         f"Joint {i + 1} reports exactly 0 position, velocity and effort "
                         "-- the arm isn't sending data for it. Torque enable is blocked "

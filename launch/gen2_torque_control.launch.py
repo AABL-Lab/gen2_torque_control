@@ -22,6 +22,7 @@ def _bridge_node(context, *args, **kwargs):
         parameters=[{
             "kinova_lib_dir": lib_dir,
             "gravity_payload": LaunchConfiguration("gravity_payload"),
+            "ignore_silent_joints": LaunchConfiguration("ignore_silent_joints"),
         }],
         remappings=[
             ("joint_states", "/gen2/joint_states_lowlevel"),
@@ -44,5 +45,9 @@ def generate_launch_description():
             "gravity_payload", default_value="[0.93, 0.0, 0.0, 0.0]",
             description="Firmware gravity payload [mass_kg, com_x, com_y, com_z] "
                         "(adaptor + Robotiq 2F-85)"),
+        DeclareLaunchArgument(
+            "ignore_silent_joints", default_value="[-1]",
+            description="0-based joints allowed to report no data without blocking "
+                        "torque enable, e.g. '[6]' for joint 7. '[-1]' means none."),
         OpaqueFunction(function=_bridge_node),
     ])

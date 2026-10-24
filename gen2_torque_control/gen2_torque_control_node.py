@@ -52,6 +52,7 @@ from std_srvs.srv import SetBool, Trigger
 
 from gen2_torque_control.controller import ControllerConfig, Feedback, Gen2Controller
 from gen2_torque_control.kinova_sdk import KinovaSdk, KinovaSdkLoadError, resolve_lib_dir
+from gen2_torque_control.ros_util import safe_publish
 
 _DEFAULTS = ControllerConfig()
 
@@ -86,6 +87,8 @@ class Gen2TorqueControlNode(Node):
         self.declare_parameter("gravity_payload", _DEFAULTS.gravity_payload)
         self.declare_parameter("continuous_joints", _DEFAULTS.continuous_joints)
         self.declare_parameter("candle_check_joints", _DEFAULTS.candle_check_joints)
+        # Empty int arrays can't be declared from a default; [-1] means none.
+        self.declare_parameter("ignore_silent_joints", [-1])
         self.declare_parameter("velocity_scale", _DEFAULTS.velocity_scale)
 
         p = lambda name: self.get_parameter(name).value  # noqa: E731
@@ -111,6 +114,7 @@ class Gen2TorqueControlNode(Node):
             serial_number=p("serial_number"),
             continuous_joints=list(p("continuous_joints")),
             candle_check_joints=list(p("candle_check_joints")),
+            ignore_silent_joints=[j for j in p("ignore_silent_joints") if j >= 0],
             velocity_scale=p("velocity_scale"),
         )
         prefix = p("joint_prefix")
@@ -131,7 +135,7 @@ class Gen2TorqueControlNode(Node):
             config=config,
             log=self.get_logger(),
             on_status=self._publish_status,
-            on_move_status=lambda s: self._move_status_pub.publish(String(data=s)),
+            on_move_status=lambda s: self._publish(self._move_status_pub, String(data=s)),
             on_feedback=self._publish_feedback,
         )
 
@@ -155,6 +159,12 @@ class Gen2TorqueControlNode(Node):
         # feedback ticks then), so virtual_spring_node's liveness check and
         # the UI badge still see a live DISABLED rather than silence.
         self.create_timer(0.5, self._status_heartbeat)
+
+        # Ctrl-C invalidates the rclpy context before destroy_node() runs;
+        # stop the 100 Hz loop at that moment rather than letting its next
+        # publish fail. destroy_node() still does the full shutdown
+        # (position mode, CloseAPI).
+        self.context.on_shutdown(self._controller.request_stop)
 
         connected = self._controller.start()
         if connected:
@@ -188,14 +198,21 @@ class Gen2TorqueControlNode(Node):
 
     # ── Publishing ────────────────────────────────────────────────────────────
 
+    def _publish(self, publisher, msg) -> None:
+        """Every publish goes through here -- most come from the controller's
+        threads, which can still be running as rclpy shuts down."""
+        safe_publish(publisher, msg, self.context.ok)
+
     def _publish_status(self, enabled: bool) -> None:
-        self._status_pub.publish(String(data="ENABLED" if enabled else "DISABLED"))
+        self._publish(self._status_pub, String(data="ENABLED" if enabled else "DISABLED"))
 
     def _status_heartbeat(self) -> None:
         if not self._controller.connected:
             self._publish_status(False)
 
     def _publish_feedback(self, fb: Feedback) -> None:
+        if not self.context.ok():
+            return  # shutting down; the clock call below would fail too
         self._publish_status(fb.enabled)
         msg = JointState()
         msg.header.stamp = self.get_clock().now().to_msg()
@@ -206,7 +223,7 @@ class Gen2TorqueControlNode(Node):
         # unchanged too -- assumed same sign convention as the command until
         # checked on hardware (gen3 turned out to need a negation).
         msg.effort = list(fb.effort_nm)
-        self._js_pub.publish(msg)
+        self._publish(self._js_pub, msg)
 
         estimate = fb.gravity_estimate_nm
         if estimate is not None and estimate is not self._last_gravity_estimate:
@@ -215,7 +232,7 @@ class Gen2TorqueControlNode(Node):
             gmsg.header.stamp = msg.header.stamp
             gmsg.name = list(self._joint_names)
             gmsg.effort = list(fb.gravity_estimate_nm)
-            self._gravity_pub.publish(gmsg)
+            self._publish(self._gravity_pub, gmsg)
 
     # ── Callbacks ─────────────────────────────────────────────────────────────
 
