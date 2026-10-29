@@ -43,7 +43,7 @@ def generate_launch_description():
                         "Empty: this package's installed copy "
                         "(see kinova_sdk.candidate_lib_dirs)."),
         DeclareLaunchArgument(
-            "gravity_payload", default_value="[0.5, 0.0, 0.0, 0.0]",
+            "gravity_payload", default_value="[0.55, 0.0, 0.0, 0.0]",
             description="Firmware gravity payload [mass_kg, com_x, com_y, com_z] "
                         "(adaptor + Robotiq 2F-85)"),
         DeclareLaunchArgument(

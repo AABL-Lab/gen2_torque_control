@@ -21,6 +21,7 @@ def make(**cfg):
     status = []
     ctrl = Gen2Controller(lambda: sdk, ControllerConfig(**cfg), ListLog(),
                           status.append, lambda s: None, lambda f: None)
+    ctrl.set_torque_command([0.0] * 7)   # a live command stream, as enable() requires
     return ctrl, sdk, status
 
 

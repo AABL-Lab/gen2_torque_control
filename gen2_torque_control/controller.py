@@ -132,9 +132,10 @@ class ControllerConfig:
     gravity_params: list[float] = field(default_factory=list)
     # [mass_kg, com_x, com_y, com_z]
     # Tuned by feel on arm -0 (adaptor + Robotiq 2F-85): 0 sags, 0.75+ floats,
-    # 0.5 near neutral. Less than the real ~0.93 kg because the firmware's
-    # model already includes some end-effector mass.
-    gravity_payload: list[float] = field(default_factory=lambda: [0.5, 0.0, 0.0, 0.0])
+    # 0.5 near neutral without springs, 0.55 best with springs on. Less than
+    # the real ~0.93 kg because the firmware's model already includes some
+    # end-effector mass.
+    gravity_payload: list[float] = field(default_factory=lambda: [0.55, 0.0, 0.0, 0.0])
     serial_number: str = ""
     # 0-based indices of the continuous joints (j2s7s300: joints 1, 3, 5, 7).
     continuous_joints: list[int] = field(default_factory=lambda: [0, 2, 4, 6])
@@ -335,6 +336,16 @@ class Gen2Controller:
                 return False, (f"Joint(s) {joints} report no data (exactly 0 position, "
                                "velocity and effort) -- not enabling torque on an arm "
                                "whose joints can't all be read.")
+            # Without a live command stream the watchdog would just disable
+            # again cmd_timeout_sec after enabling.
+            age = (float("inf") if self._last_cmd_time is None
+                   else time.perf_counter() - self._last_cmd_time)
+            if age > self._cfg.cmd_timeout_sec:
+                return False, ("No torque commands arriving on gen2/joint_torque_command "
+                               + ("yet" if self._last_cmd_time is None
+                                  else f"for {age:.1f}s")
+                               + " -- start springcontroller (wait for its SAFE status) "
+                               "or the zero-torque publisher first.")
             self._mode = Mode.ENABLING
         ok, msg = self._enter_torque_mode()
         with self._state_lock:

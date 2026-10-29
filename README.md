@@ -38,7 +38,7 @@ the Gen3 through `gen3_torque_control`.
 ### Key parameters
 
 - `gravity_payload` `[mass_kg, com_x, com_y, com_z]`
-  - Default `[0.5, 0, 0, 0]`, tuned by feel on arm -0 with the adaptor + Robotiq 2F-85: 0 kg sags, 0.75 kg and above float back to candle, 0.5 kg feels near neutral.
+  - Default `[0.55, 0, 0, 0]`, tuned by feel on arm -0 with the adaptor + Robotiq 2F-85: 0 kg sags, 0.75 kg and above float back to candle, 0.5 kg felt near neutral without springs, 0.55 kg best with springs on.
   - It's less than the real end-effector mass (about 0.93 kg) because the firmware's built-in model already includes some end-effector mass.
   - A wrong payload also makes Kinova's protection freeze the arm on light presses (it seems to compare measured with expected torque). At 0.5 kg, firm, fast hand-guiding didn't trip it.
   - **Weigh the real adaptor + gripper and tune this.**
@@ -56,6 +56,7 @@ the Gen3 through `gen3_torque_control`.
   - The node notices, and publishes `DISABLED`.
 - `torque_limit_nm`: `[40, 80, 40, 40, 20, 20, 20]` (URDF effort limits).
 - `cmd_timeout_sec`: 0.2. Stale commands disable torque mode.
+  - Enable is refused unless commands are already arriving, so start springcontroller (and wait for its `SAFE` status) or the zero-torque publisher before enabling.
 - `ignore_silent_joints` (0-based; launch arg default `[-1]` = none): a joint whose position, velocity and effort read exactly 0 normally blocks torque enable and forces a disable.
   - Listing it here (`ignore_silent_joints:="[6]"` for joint 7) only logs a warning instead.
   - **Trade-off:** its torque is still commanded while its state is unknown. Meant for the arm's current generic mode, where joint 7 isn't reported.

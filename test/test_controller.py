@@ -32,7 +32,24 @@ def make(**cfg):
         on_feedback=feedback.append,
     )
     assert ctrl._connect()
+    ctrl.set_torque_command([0.0] * 7)   # a live command stream, as enable() requires
     return ctrl, sdk, status, moves, feedback
+
+
+def test_enable_refused_without_command_stream():
+    sdk = FakeSdk()
+    ctrl = Gen2Controller(lambda: sdk, ControllerConfig(cmd_timeout_sec=0.05), ListLog(),
+                          lambda e: None, lambda s: None, lambda f: None)
+    assert ctrl._connect()
+    ok, msg = ctrl.enable()
+    assert not ok and "No torque commands arriving" in msg and "yet" in msg
+    assert "switch_trajectory_torque(True)" not in sdk.calls
+    ctrl.set_torque_command([0.0] * 7)
+    time.sleep(0.08)                      # stream went stale
+    ok, msg = ctrl.enable()
+    assert not ok and "for 0." in msg
+    ctrl.set_torque_command([0.0] * 7)
+    assert ctrl.enable()[0]
 
 
 def test_enable_sequence_order():
