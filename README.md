@@ -133,6 +133,10 @@ The bridge needs the controller in its 7-DOF spherical configuration. The connec
   - Power-cycle the arm afterwards, then check the bridge's robot-type line and joint 7.
   - The report also shows `TorqueSensorsEnable`; torque mode needs the torque sensors on.
 
+## Kinova Development Center
+
+Kinova's GUI tool (firmware updates, arm type, factory reset) only supports Ubuntu 14.04/16.04. `tools/devcenter_docker/` runs it in an Ubuntu 16.04 container with the arm's USB and your display passed through; see its README.
+
 ## If enable fails
 
 `tools/torque_switch_probe.py` runs the position → torque switch four ways and reports which ones the arm accepts:
