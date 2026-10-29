@@ -31,6 +31,7 @@ class TorqueSetup:
     inactivity_type: Optional[int] = None
     gravity_type: str = "unchanged"
     gravity_params: Sequence[float] = ()
+    robot_protection: Optional[int] = None
 
 
 def configure(sdk, setup: TorqueSetup) -> None:
@@ -39,6 +40,8 @@ def configure(sdk, setup: TorqueSetup) -> None:
     sdk.set_torque_safety_factor(setup.safety_factor)
     if setup.inactivity_type is not None:
         sdk.set_torque_inactivity_type(setup.inactivity_type)
+    if setup.robot_protection is not None:
+        sdk.set_torque_robot_protection(setup.robot_protection)
     if setup.gravity_type == "optimal":
         sdk.set_gravity_optimal_z_param(setup.gravity_params)
         sdk.set_gravity_type(OPTIMAL)
@@ -103,6 +106,13 @@ def switch_and_confirm(
 
 
 # ── Probe (tools/torque_switch_probe.py) ──────────────────────────────────────
+
+def protection_runs(levels: Sequence[int], safety_factor: float,
+                    payload: Sequence[float]) -> list[tuple[str, TorqueSetup]]:
+    """One kinova-ros-style setup (variant A) per SetTorqueRobotProtection level."""
+    return [(f"prot{level}", TorqueSetup(safety_factor, payload, robot_protection=level))
+            for level in levels]
+
 
 def probe_variants(safety_factor: float, payload: Sequence[float]) -> dict[str, TorqueSetup]:
     """A: kinova-ros's sequence. B/C add one extra call each; D adds both

@@ -255,6 +255,7 @@ _SIGNATURES: dict[str, list] = {
     "SendAngularTorqueCommand": [CommandArray],
     "SetTorqueSafetyFactor": [ctypes.c_float],
     "SetTorqueInactivityType": [_I],
+    "SetTorqueRobotProtection": [_I],
     "SetTorqueZero": [_I],
     "SetGravityType": [_I],
     "SetGravityPayload": [PayloadArray],
@@ -502,6 +503,12 @@ class KinovaSdk:
 
     def set_torque_safety_factor(self, factor: float) -> None:
         self._call("SetTorqueSafetyFactor", float(factor))
+
+    def set_torque_robot_protection(self, level: int) -> None:
+        """Torque-mode protection level. Undocumented beyond the signature; kinova-ros
+        binds it but never calls it. Live tests suggest some protection freezes the
+        arm (back to position mode) on abrupt external torque, e.g. a press or bounce."""
+        self._call("SetTorqueRobotProtection", int(level))
 
     def set_torque_inactivity_type(self, inactivity_type: int) -> None:
         """0: fall back to position mode, 1: zero torque, on command timeout."""

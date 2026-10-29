@@ -122,6 +122,9 @@ class ControllerConfig:
     # it (kinova-ros doesn't; Jaco2's default is 1, a gravity-compensated
     # hold). cmd_timeout_sec's own watchdog applies either way.
     torque_inactivity_type: int = -1
+    # SetTorqueRobotProtection level on enable; -1: don't call it (kinova-ros
+    # doesn't). Pick a level with tools/torque_switch_probe.py --robot-protection.
+    torque_robot_protection: int = -1
     # How long to wait for GetTrajectoryTorqueMode to report torque mode
     # after SwitchTrajectoryTorque(TORQUE).
     torque_mode_confirm_sec: float = 2.0
@@ -573,6 +576,8 @@ class Gen2Controller:
                 control_type=TORQUE_CONTROL_TYPES[cfg.torque_control_type],
                 inactivity_type=(None if cfg.torque_inactivity_type < 0
                                  else cfg.torque_inactivity_type),
+                robot_protection=(None if cfg.torque_robot_protection < 0
+                                  else cfg.torque_robot_protection),
                 gravity_type=cfg.gravity_type,
                 gravity_params=cfg.gravity_params,
             ))

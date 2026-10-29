@@ -23,6 +23,7 @@ def _bridge_node(context, *args, **kwargs):
             "kinova_lib_dir": lib_dir,
             "gravity_payload": LaunchConfiguration("gravity_payload"),
             "ignore_silent_joints": LaunchConfiguration("ignore_silent_joints"),
+            "torque_robot_protection": LaunchConfiguration("torque_robot_protection"),
         }],
         remappings=[
             ("joint_states", "/gen2/joint_states_lowlevel"),
@@ -49,5 +50,10 @@ def generate_launch_description():
             "ignore_silent_joints", default_value="[-1]",
             description="0-based joints allowed to report no data without blocking "
                         "torque enable, e.g. '[6]' for joint 7. '[-1]' means none."),
+        DeclareLaunchArgument(
+            "torque_robot_protection", default_value="-1",
+            description="SetTorqueRobotProtection level applied on enable; -1 = don't set "
+                        "(firmware's own). Choose with torque_switch_probe.py "
+                        "--robot-protection."),
         OpaqueFunction(function=_bridge_node),
     ])

@@ -61,6 +61,10 @@ class FakeSdk:
     def set_torque_safety_factor(self, f): self._rec("set_torque_safety_factor")
     def set_torque_inactivity_type(self, t): self._rec(f"set_torque_inactivity_type({t})")
     def set_torque_zero(self, a): self._rec(f"set_torque_zero({a})")
+
+    def set_torque_robot_protection(self, level):
+        self._rec(f"set_torque_robot_protection({level})")
+
     def set_gravity_type(self, t): self._rec("set_gravity_type")
     def set_gravity_payload(self, p): self._rec("set_gravity_payload")
     def set_gravity_optimal_z_param(self, p): self._rec("set_gravity_optimal_z_param")

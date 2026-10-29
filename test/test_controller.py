@@ -64,6 +64,15 @@ def test_enable_calls_optional_setup_when_configured():
     assert sdk.calls.index("set_torque_inactivity_type(0)") < switch
 
 
+def test_robot_protection_only_set_when_configured():
+    ctrl, sdk, _, _, _ = make()
+    assert ctrl.enable()[0]
+    assert not any(c.startswith("set_torque_robot_protection") for c in sdk.calls)
+    ctrl, sdk, _, _, _ = make(torque_robot_protection=1)
+    assert ctrl.enable()[0]
+    assert "set_torque_robot_protection(1)" in sdk.calls
+
+
 def test_enable_waits_for_slow_torque_mode_report():
     ctrl, sdk, _, _, _ = make(torque_mode_confirm_sec=1.0)
     original = sdk.get_trajectory_torque_mode

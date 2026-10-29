@@ -5,7 +5,7 @@ import pytest
 from fake_sdk import FakeSdk
 from gen2_torque_control.kinova_sdk import KinovaSdkError
 from gen2_torque_control.torque_switch import (
-    probe_variants, run_probe_variant, switch_and_confirm,
+    probe_variants, protection_runs, run_probe_variant, switch_and_confirm,
 )
 
 NO_SLEEP = {"sleep": lambda s: None}
@@ -55,6 +55,16 @@ def test_switch_records_mode_changes_and_times_out():
     assert not result.ok
     assert [m for _, m in result.modes_seen] == [0]  # one entry: the value never changed
     assert result.waited_sec > 0.5
+
+
+def test_protection_runs_set_level_before_switch():
+    runs = protection_runs([0, 2], 1.0, [0.55, 0, 0, 0])
+    assert [n for n, _ in runs] == ["prot0", "prot2"]
+    sdk = FakeSdk()
+    run_probe_variant(sdk, runs[1][1], 7, 0.1, sleep=lambda s: None)
+    switch = sdk.calls.index("switch_trajectory_torque(True)")
+    assert sdk.calls.index("set_torque_robot_protection(2)") < switch
+    assert sdk.calls[-1] == "switch_trajectory_torque(False)"
 
 
 class FakeClock:
