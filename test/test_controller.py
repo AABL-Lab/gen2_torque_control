@@ -244,19 +244,51 @@ def test_move_unwraps_continuous_joints_and_succeeds():
     assert ctrl._mode is Mode.IDLE
 
 
+def settled_history(ctrl, pos, effort=None, vel=None, seconds=1.2):
+    """Backfill the settle window as if the arm had sat at `pos` for `seconds`."""
+    now = time.perf_counter()
+    ctrl._recent.clear()
+    for k in range(int(seconds * 100)):
+        ctrl._recent.append((now - seconds + k * 0.01, list(pos),
+                             list(vel or [0.0] * 7), list(effort or [0.0] * 7)))
+
+
 def test_zero_torque_requires_candle_pose():
     ctrl, sdk, _, _, _ = make()
     sdk.position = [180.0] * 5 + [100.0, 180.0]
     ctrl.step()
+    settled_history(ctrl, sdk.position)
     ok, msg = ctrl.zero_torque_sensors()
     assert not ok and "[6]" in msg
     # joint 7 (vertical axis at candle) may be anywhere
     sdk.position = [180.0, 182.0, 179.0, -180.0, 540.0, 180.0, 37.0]
     ctrl.step()
+    settled_history(ctrl, sdk.position)
     ok, _ = ctrl.zero_torque_sensors()
     assert ok
     assert [c for c in sdk.calls if c.startswith("set_torque_zero")] == [
         f"set_torque_zero({a})" for a in (16, 17, 18, 19, 20, 21, 25)]
+
+
+def test_zero_torque_refused_until_settled():
+    ctrl, sdk, _, _, _ = make()
+    candle = [180.0] * 7
+    sdk.position = candle
+    ctrl.step()
+    ok, msg = ctrl.zero_torque_sensors()           # only one tick of history
+    assert not ok and "hasn't settled" in msg
+    # still ringing: joint 2 torque swings 0.6 N*m within the last second
+    settled_history(ctrl, candle)
+    ctrl._recent[-10] = (ctrl._recent[-10][0], candle, [0.0] * 7, [0, 0.6, 0, 0, 0, 0, 0])
+    ok, msg = ctrl.zero_torque_sensors()
+    assert not ok and "torque still varying" in msg and "[2]" in msg
+    # still moving
+    settled_history(ctrl, candle, vel=[0, 0, 0, 0.5, 0, 0, 0])
+    ok, msg = ctrl.zero_torque_sensors()
+    assert not ok and "still moving" in msg and "[4]" in msg
+    # quiet for > 1 s -> zeroes
+    settled_history(ctrl, candle, effort=[0.02] * 7, vel=[0.02] * 7)
+    assert ctrl.zero_torque_sensors()[0]
 
 
 def test_gravity_optimal_requires_params():

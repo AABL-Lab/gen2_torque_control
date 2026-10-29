@@ -31,7 +31,7 @@ the Gen3 through `gen3_torque_control`.
 | `gen2_torque_control/move_status` | `String` | `IDLE` / `MOVING` / `SUCCEEDED` / `ABORTED` / `TIMEOUT` / `FAILED: …` |
 | `gen2_torque_control/abort_move` | `Trigger` | |
 | `gen2_torque_control/clear_faults` | `Trigger` | restarts the SDK control API (Gen2 has no fault-clear call) |
-| `gen2_torque_control/zero_torque_sensors` | `Trigger` | candle pose only (joints 1–6 at π ± 0.09 rad; joint 7 is vertical there, so it isn't checked) |
+| `gen2_torque_control/zero_torque_sensors` | `Trigger` | candle pose only (joints 1–6 at π ± 0.09 rad; joint 7 is vertical there, so it isn't checked), and only once the arm has been still for 1 s: velocities < 0.3°/s, joints 1–6 within 0.1°, joint torques varying < 0.3 N·m. Catches zeroing while the arm still rings after a move, or while a loose base is still rocking. It doesn't catch a base that has settled at a tilt. |
 | `gen2_torque_control/firmware_gravity_torque` | `JointState` (effort) | firmware's own gravity-torque estimate, 10 Hz |
 | `gen2_torque_control/gripper_command` | `SetBool` | not supported yet |
 

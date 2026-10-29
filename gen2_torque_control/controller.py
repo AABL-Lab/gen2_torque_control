@@ -29,6 +29,7 @@ is not thread-safe. Mode transitions go through _state_lock.
 
 from __future__ import annotations
 
+import collections
 import enum
 import math
 import threading
@@ -78,6 +79,43 @@ def candle_pose_violations(pos_deg, joints=CANDLE_CHECK_JOINTS) -> list[int]:
 # many consecutive ticks (0.2 s at 100 Hz) isn't being reported by the SDK --
 # a real encoder/torque sensor is never that exact.
 SILENT_JOINT_TICKS = 20
+
+# zero_torque_sensors also requires the arm to have settled: over the last
+# SETTLE_SEC, every joint velocity under SETTLE_MAX_VEL_DEG_S, and joints 1-6
+# within SETTLE_MAX_POS_RANGE_DEG and SETTLE_MAX_EFFORT_RANGE_NM (the torque
+# sensors keep fluctuating while the arm still rings after a move; at rest
+# they hold within a few hundredths of a N*m).
+SETTLE_SEC = 1.0
+SETTLE_MAX_VEL_DEG_S = 0.3
+SETTLE_MAX_POS_RANGE_DEG = 0.1
+SETTLE_MAX_EFFORT_RANGE_NM = 0.3
+
+
+def settle_violations(samples, now: float, joints) -> list[str]:
+    """Reasons the arm hasn't settled, from (t, pos_deg, vel_deg_s, effort_nm)
+    samples; empty list if it has. `joints`: 0-based joints for the position
+    and effort checks (velocity is checked on all)."""
+    window = [s for s in samples if s[0] >= now - SETTLE_SEC]
+    if not samples or samples[0][0] > now - SETTLE_SEC or len(window) < 2:
+        return [f"less than {SETTLE_SEC:.0f} s of joint feedback yet"]
+    reasons = []
+    fast = sorted({i + 1 for _, _, vel, _ in window for i, v in enumerate(vel)
+                   if abs(v) > SETTLE_MAX_VEL_DEG_S})
+    if fast:
+        reasons.append(f"joints {fast} still moving (> {SETTLE_MAX_VEL_DEG_S} deg/s)")
+    drift = [j + 1 for j in joints
+             if max(s[1][j] for s in window) - min(s[1][j] for s in window)
+             > SETTLE_MAX_POS_RANGE_DEG]
+    if drift:
+        reasons.append(f"joints {drift} moved > {SETTLE_MAX_POS_RANGE_DEG} deg")
+    ringing = [j + 1 for j in joints
+               if max(s[3][j] for s in window) - min(s[3][j] for s in window)
+               > SETTLE_MAX_EFFORT_RANGE_NM]
+    if ringing:
+        reasons.append(f"joints {ringing} torque still varying "
+                       f"(> {SETTLE_MAX_EFFORT_RANGE_NM} N*m)")
+    return reasons
+
 
 # "firmware_default": never call SetTorqueControlType, as kinova-ros doesn't.
 TORQUE_CONTROL_TYPES = {
@@ -257,6 +295,10 @@ class Gen2Controller:
         self._consecutive_sdk_errors = 0
         self._tick = 0
         self._last_position_deg: Optional[list[float]] = None
+        # (t, pos_deg, vel_deg_s, effort_nm) for the settle check; a little
+        # more than SETTLE_SEC at the control rate.
+        self._recent = collections.deque(
+            maxlen=int(SETTLE_SEC * config.control_rate_hz * 1.5) + 2)
         self._last_gravity_estimate: Optional[list[float]] = None
         # Joints whose position, velocity and effort have all read exactly
         # 0.0 for SILENT_JOINT_TICKS ticks -- see _update_silent_joints.
@@ -429,6 +471,7 @@ class Gen2Controller:
             if self._mode is not Mode.IDLE:
                 return False, f"Only available while idle (currently {self._mode.value})."
             pos = self._last_position_deg
+            recent = list(self._recent)
         if pos is None:
             return False, "No joint feedback yet."
         off = candle_pose_violations(pos, self._cfg.candle_check_joints)
@@ -438,6 +481,12 @@ class Gen2Controller:
                 f"Not in the candle pose (joints {checked} at pi rad +- "
                 f"{math.radians(CANDLE_TOLERANCE_DEG):.2f} rad); joints {off} are out. "
                 "Not zeroing.")
+        unsettled = settle_violations(recent, time.perf_counter(),
+                                      self._cfg.candle_check_joints)
+        if unsettled:
+            return False, ("The arm hasn't settled yet: " + "; ".join(unsettled)
+                           + f". Wait until it's been still for {SETTLE_SEC:.0f} s, "
+                           "then zero again. Not zeroing.")
 
         def zero(sdk):
             for addr in ACTUATOR_ADDRESSES[:self._cfg.n_joints]:
@@ -722,6 +771,10 @@ class Gen2Controller:
             mode = Mode.IDLE
 
         self._update_silent_joints(pos, vel, eff)
+        with self._state_lock:
+            self._recent.append((time.perf_counter(), list(pos),
+                                 [kinova_velocity_to_deg_s(v, self._cfg.velocity_scale)
+                                  for v in vel], list(eff)))
 
         with self._state_lock:
             self._last_position_deg = list(pos)
