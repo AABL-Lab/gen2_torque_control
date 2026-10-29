@@ -59,7 +59,9 @@ the Gen3 through `gen3_torque_control`.
 - `ignore_silent_joints` (0-based; launch arg default `[-1]` = none): a joint whose position, velocity and effort read exactly 0 normally blocks torque enable and forces a disable.
   - Listing it here (`ignore_silent_joints:="[6]"` for joint 7) only logs a warning instead.
   - **Trade-off:** its torque is still commanded while its state is unknown. Meant for the arm's current generic mode, where joint 7 isn't reported.
-- `velocity_scale`: 2.0. kinova-ros says firmware velocities read at half speed.
+- `velocity_scale`: 1.0.
+  - kinova-ros doubles the SDK's velocity ("firmware velocities read at half speed").
+  - On arm -0 the raw value already matches d(position)/dt: the doubled value read exactly 2× in recorded bags. So no doubling.
   - **Unverified on this arm.**
 
 ## Setup

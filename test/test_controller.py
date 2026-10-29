@@ -251,8 +251,10 @@ def test_helpers():
     assert wrap_deg(190.0) == pytest.approx(-170.0)
     assert wrap_deg(-180.0) == pytest.approx(180.0)
     assert nearest_equivalent_deg(10.0, 355.0) == pytest.approx(370.0)
-    assert kinova_velocity_to_deg_s(350.0) == pytest.approx(-20.0)
-    assert kinova_velocity_to_deg_s(10.0) == pytest.approx(20.0)
+    assert kinova_velocity_to_deg_s(350.0) == pytest.approx(-10.0)
+    assert kinova_velocity_to_deg_s(10.0) == pytest.approx(10.0)
+    # opt-in kinova-ros-style doubling still unwraps first
+    assert kinova_velocity_to_deg_s(350.0, scale=2.0) == pytest.approx(-20.0)
 
 
 def test_connect_queries_arm_like_kinova_ros():

@@ -149,9 +149,10 @@ class ControllerConfig:
     # read the firmware's gravity-torque estimate.
     mode_check_every: int = 10
     gravity_estimate_every: int = 10
-    # See kinova_velocity_to_deg_s. Unverified on this arm -- compare against
-    # d(position)/dt on hardware before trusting velocity-based damping.
-    velocity_scale: float = 2.0
+    # See kinova_velocity_to_deg_s. 1.0: on arm -0 the SDK's velocity already
+    # matches d(position)/dt (kinova-ros's x2 made it read double, which
+    # doubled springcontroller's velocity damping).
+    velocity_scale: float = 1.0
 
     def validate(self) -> None:
         if len(self.torque_limit_nm) != self.n_joints:
@@ -195,14 +196,15 @@ def wrap_deg(angle: float) -> float:
     return a - 180.0
 
 
-def kinova_velocity_to_deg_s(raw: float, scale: float = 2.0) -> float:
+def kinova_velocity_to_deg_s(raw: float, scale: float = 1.0) -> float:
     """
     The SDK reports angular velocity as 0..180 for positive and 181..360 for
-    negative values (kinova_arm.cpp's convertKinDeg), and kinova_comm.cpp
+    negative values (kinova_arm.cpp's convertKinDeg). kinova_comm.cpp also
     doubles it ("velocities reported back by firmware seem to be half of
-    actual value"). kinova-ros doubles *before* unwrapping, which turns a
-    small negative velocity into a large positive one (raw 350 -> 700 ->
-    340 deg/s); unwrap first, then scale.
+    actual value"), but on our arm the raw value already matches
+    d(position)/dt, so the default scale is 1. (kinova-ros also doubles
+    *before* unwrapping, which turns a small negative velocity into a large
+    positive one; unwrap first, then scale.)
     """
     return (raw - 360.0 if raw > 180.0 else raw) * scale
 
