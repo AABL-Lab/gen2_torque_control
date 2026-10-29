@@ -16,7 +16,7 @@ Stand by the arm while it runs.
 
 Usage:
     python3 torque_switch_probe.py [--variants A,B,C,D] [--confirm-sec 3] [--hold-sec 5]
-        [--payload 0.93 0 0 0] [--safety-factor 1.0] [--lib-dir DIR]
+        [--payload 0.5 0 0 0] [--safety-factor 1.0] [--lib-dir DIR]
 """
 
 import argparse
@@ -76,7 +76,7 @@ def main() -> None:
     ap.add_argument("--hold-sec", type=float, default=0.0,
                     help="After reaching torque mode, keep it (streaming zeros) this long "
                          "and record whether/when the arm drops out on its own.")
-    ap.add_argument("--payload", type=float, nargs=4, default=[0.93, 0.0, 0.0, 0.0],
+    ap.add_argument("--payload", type=float, nargs=4, default=[0.5, 0.0, 0.0, 0.0],
                     metavar=("KG", "X", "Y", "Z"))
     ap.add_argument("--safety-factor", type=float, default=1.0)
     ap.add_argument("--robot-protection", default="",

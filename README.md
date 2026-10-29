@@ -38,7 +38,9 @@ the Gen3 through `gen3_torque_control`.
 ### Key parameters
 
 - `gravity_payload` `[mass_kg, com_x, com_y, com_z]`
-  - Default `[0.93, 0, 0, 0]`: 2F-85 0.83 kg (its URDF) plus a 0.1 kg adaptor placeholder.
+  - Default `[0.5, 0, 0, 0]`, tuned by feel on arm -0 with the adaptor + Robotiq 2F-85: 0 kg sags, 0.75 kg and above float back to candle, 0.5 kg feels near neutral.
+  - It's less than the real end-effector mass (about 0.93 kg) because the firmware's built-in model already includes some end-effector mass.
+  - A wrong payload also makes Kinova's protection freeze the arm on light presses (it seems to compare measured with expected torque). At 0.5 kg, firm, fast hand-guiding didn't trip it.
   - **Weigh the real adaptor + gripper and tune this.**
 - `gravity_type`: `unchanged` (default), `optimal` or `manual`.
   - `unchanged` sets only the payload and never overwrites the robot's stored gravity model.
