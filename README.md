@@ -34,6 +34,42 @@ the Gen3 through `gen3_torque_control`.
 | `gen2_torque_control/zero_torque_sensors` | `Trigger` | candle pose only (joints 1–6 at π ± 0.09 rad; joint 7 is vertical there, so it isn't checked), and only once the arm has been still for 1 s: velocities < 0.3°/s, joints 1–6 within 0.1°, joint torques varying < 0.3 N·m. Catches zeroing while the arm still rings after a move, or while a loose base is still rocking. It doesn't catch a base that has settled at a tilt. |
 | `gen2_torque_control/firmware_gravity_torque` | `JointState` (effort) | firmware's own gravity-torque estimate, 10 Hz |
 | `gen2_torque_control/gripper_command` | `SetBool` | not supported yet |
+| `gen2_arm_controller/follow_joint_trajectory` | `control_msgs/FollowJointTrajectory` action | for MoveIt; only while torque is disabled — see below |
+
+## Planned motion (MoveIt / FollowJointTrajectory)
+
+The node serves `gen2_arm_controller/follow_joint_trajectory`, which is what
+MoveIt's simple controller manager drives (see the `gen2_moveit_config`
+package). It runs in position mode only: disable torque control first, or
+the goal is aborted with a message saying so.
+
+- Tracking: every 100 Hz tick sends an `ANGULAR_VELOCITY` point,
+  `v = v_planned + traj_kp · (q_planned − q)`, clamped per joint to
+  `traj_max_vel_deg_s` (the URDF velocity limits). kinova-ros's ROS 1
+  controller streamed the planned velocity open-loop; the position term
+  here corrects drift. Velocity mode is fail-safe: if points stop arriving,
+  the arm stops.
+- Continuous joints (1, 3, 5, 7) are unwrapped so the plan starts at the
+  equivalent angle nearest the arm and never unwinds a full turn.
+- The first point must be within `traj_start_tol_deg` (3°) of the arm. A
+  goal whose first point is later than t = 0 starts from the current pose.
+- Aborts: any joint further than the path tolerance from the plan
+  (`PATH_TOLERANCE_VIOLATED`, default 10°), not settled within the goal
+  tolerance (2°) `goal_time_tolerance` after the end (`GOAL_TOLERANCE_VIOLATED`,
+  default 1 s), connection lost. Goal tolerances in the action goal override
+  the defaults (0 = default, negative = don't check, as in
+  joint_trajectory_controller).
+- Cancel (action cancel, or the `abort_move` service) sends a zero velocity
+  and erases the firmware's trajectory queue.
+- One goal at a time; a second goal is rejected while one runs.
+
+First test on the arm: torque disabled, a 10° move of one joint over 3 s,
+hand on the E-STOP:
+
+```
+ros2 action send_goal /gen2_arm_controller/follow_joint_trajectory \
+  control_msgs/action/FollowJointTrajectory "{trajectory: {joint_names: [j2s7s300_joint_1, j2s7s300_joint_2, j2s7s300_joint_3, j2s7s300_joint_4, j2s7s300_joint_5, j2s7s300_joint_6, j2s7s300_joint_7], points: [{positions: [<current 7 angles, rad>], time_from_start: {sec: 0}}, {positions: [<same, joint 7 + 0.17>], time_from_start: {sec: 3}}]}}" --feedback
+```
 
 ### Key parameters
 
@@ -162,8 +198,13 @@ Kinova's GUI tool (firmware updates, arm type, factory reset) only supports Ubun
 ## Tests
 
 ```
-python3 -m pytest test/test_controller.py test/test_kinova_sdk_layout.py test/test_lib_lookup.py test/test_torque_switch.py
+python3 -m pytest test/test_controller.py test/test_kinova_sdk_layout.py test/test_lib_lookup.py test/test_torque_switch.py test/test_trajectory.py test/test_fjt_action.py
 ```
 
-These run against a fake SDK, with no arm and no ROS graph. The layout test
-compares the ctypes struct sizes against `sizeof()` from the real headers.
+These run against a fake SDK, with no arm. The layout test compares the
+ctypes struct sizes against `sizeof()` from the real headers.
+`test_fjt_action.py` starts the node in-process (rclpy, no launch) with the
+SDK replaced by the fake, and drives the action server end to end.
+`test/conftest.py` puts this source tree first on `sys.path`, so the tests
+check the code here even when a sourced workspace has an older install of
+the package on `PYTHONPATH`.

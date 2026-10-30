@@ -24,6 +24,9 @@ def _bridge_node(context, *args, **kwargs):
             "gravity_payload": LaunchConfiguration("gravity_payload"),
             "ignore_silent_joints": LaunchConfiguration("ignore_silent_joints"),
             "torque_robot_protection": LaunchConfiguration("torque_robot_protection"),
+            "traj_kp": LaunchConfiguration("traj_kp"),
+            "traj_path_tol_deg": LaunchConfiguration("traj_path_tol_deg"),
+            "traj_goal_tol_deg": LaunchConfiguration("traj_goal_tol_deg"),
         }],
         remappings=[
             ("joint_states", "/gen2/joint_states_lowlevel"),
@@ -55,5 +58,15 @@ def generate_launch_description():
             description="SetTorqueRobotProtection level applied on enable; -1 = don't set "
                         "(firmware's own). Choose with torque_switch_probe.py "
                         "--robot-protection."),
+        DeclareLaunchArgument(
+            "traj_kp", default_value="2.0",
+            description="FollowJointTrajectory position-error gain [1/s] added to the "
+                        "trajectory's own velocity."),
+        DeclareLaunchArgument(
+            "traj_path_tol_deg", default_value="10.0",
+            description="Default per-joint path tolerance [deg] when a goal sets none."),
+        DeclareLaunchArgument(
+            "traj_goal_tol_deg", default_value="2.0",
+            description="Default per-joint goal tolerance [deg] when a goal sets none."),
         OpaqueFunction(function=_bridge_node),
     ])

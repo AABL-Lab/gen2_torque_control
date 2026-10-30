@@ -18,6 +18,9 @@ class FakeSdk:
         self.force = [0.0] * 7
         self.gravity = [0.0] * 7
         self.last_torque_cmd = None
+        self.last_velocity_cmd = None
+        # >0: send_angular_velocity advances position by v * integrate_dt.
+        self.integrate_dt = 0.0
         self.fail: set[str] = set()       # method names that raise
         self.refuse_torque_mode = False   # SwitchTrajectoryTorque accepted, mode stays 0
         self.devices = [FakeDevice()]
@@ -104,3 +107,12 @@ class FakeSdk:
     def send_angular_position(self, target, s1, s2):
         self._rec("send_angular_position")
         self.move_target = list(target)
+
+    def send_angular_velocity(self, v):
+        self._rec("send_angular_velocity")
+        self.last_velocity_cmd = list(v)
+        if self.integrate_dt:
+            # Ideal velocity tracking: the joint moves at the commanded rate
+            # for one control period.
+            self.velocity = list(v)
+            self.position = [p + vi * self.integrate_dt for p, vi in zip(self.position, v)]

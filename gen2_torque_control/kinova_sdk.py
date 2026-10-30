@@ -53,6 +53,7 @@ OPTIMAL = 1
 
 # POSITION_TYPE
 ANGULAR_POSITION = 2
+ANGULAR_VELOCITY = 8
 
 # HAND_MODE
 HAND_NOMOVEMENT = 0
@@ -575,6 +576,17 @@ class KinovaSdk:
         point.LimitationsActive = 1
         point.Limitations.speedParameter1 = float(speed_joints_123)
         point.Limitations.speedParameter2 = float(speed_joints_4567)
+        self._call("SendAdvanceTrajectory", point)
+
+    def send_angular_velocity(self, velocity_deg_s: Sequence[float]) -> None:
+        """Send one ANGULAR_VELOCITY point [deg/s] (kinova_comm.cpp's
+        setJointVelocities: the velocities ride in Position.Actuators, no
+        limitations). The firmware holds it for one control period, so it
+        must be re-sent every tick -- the arm stops if streaming stops."""
+        point = TrajectoryPoint()
+        point.Position.Type = ANGULAR_VELOCITY
+        point.Position.HandMode = HAND_NOMOVEMENT
+        point.Position.Actuators = AngularInfo.from_list(velocity_deg_s)
         self._call("SendAdvanceTrajectory", point)
 
     def erase_all_trajectories(self) -> None:

@@ -42,6 +42,8 @@ from gen2_torque_control.kinova_sdk import (
     KinovaSdkError, KinovaSdkLoadError, ROBOT_TYPE_NAMES, SPHERICAL_7DOF_SERVICE,
 )
 from gen2_torque_control.torque_switch import TorqueSetup, configure, switch_and_confirm
+from gen2_torque_control import trajectory as traj
+from gen2_torque_control.trajectory import TrajectoryOutcome, TrajectorySpec
 
 # Bound on waiting for _sdk_lock from anything on the disable/shutdown/
 # service path, so a wedged SDK call elsewhere can't hang those too.
@@ -132,6 +134,7 @@ class Mode(enum.Enum):
     ENABLING = "ENABLING"    # enable sequence in progress
     TORQUE = "TORQUE"        # torque mode, streaming commands
     MOVING = "MOVING"        # high-level joint move in progress
+    TRAJECTORY = "TRAJECTORY"  # streaming velocity commands along a trajectory
 
 
 class Logger(Protocol):
@@ -192,6 +195,24 @@ class ControllerConfig:
     # matches d(position)/dt (kinova-ros's x2 made it read double, which
     # doubled springcontroller's velocity damping).
     velocity_scale: float = 1.0
+    # FollowJointTrajectory tracking: each tick sends
+    #   v = v_desired + traj_kp * (q_desired - q), clamped per joint,
+    # as an ANGULAR_VELOCITY point. 1/s.
+    traj_kp: float = 2.0
+    # Per-joint velocity clamp [deg/s]: the URDF limits (0.628 rad/s on
+    # joints 1-4, 0.838 on 5-6, 0.785 on 7).
+    traj_max_vel_deg_s: list[float] = field(
+        default_factory=lambda: [36.0, 36.0, 36.0, 36.0, 48.0, 48.0, 45.0])
+    # The first point must be this close to the current pose.
+    traj_start_tol_deg: float = 3.0
+    # Defaults when the goal leaves a tolerance at 0 / unset.
+    traj_path_tol_deg: float = 10.0
+    traj_goal_tol_deg: float = 2.0
+    traj_goal_time_tol_s: float = 1.0
+    # "Stopped" at the goal: every joint slower than this.
+    traj_stopped_vel_deg_s: float = 0.5
+    # on_traj_feedback every Nth control tick (10 Hz at 100 Hz).
+    traj_feedback_every: int = 10
 
     def validate(self) -> None:
         if len(self.torque_limit_nm) != self.n_joints:
@@ -215,6 +236,10 @@ class ControllerConfig:
             raise ValueError("gravity_payload must be [mass_kg, com_x, com_y, com_z].")
         if not 0.0 <= self.torque_safety_factor <= 1.0:
             raise ValueError("torque_safety_factor must be in [0, 1].")
+        if len(self.traj_max_vel_deg_s) != self.n_joints:
+            raise ValueError(f"traj_max_vel_deg_s needs {self.n_joints} entries.")
+        if self.traj_kp < 0.0 or any(v <= 0.0 for v in self.traj_max_vel_deg_s):
+            raise ValueError("traj_kp must be >= 0 and traj_max_vel_deg_s > 0.")
 
 
 @dataclass
@@ -263,6 +288,8 @@ class Gen2Controller:
         on_status: Callable[[bool], None],
         on_move_status: Callable[[str], None],
         on_feedback: Callable[[Feedback], None],
+        on_traj_done: Optional[Callable[[TrajectoryOutcome], None]] = None,
+        on_traj_feedback: Optional[Callable[[list, list, list], None]] = None,
     ) -> None:
         config.validate()
         self._cfg = config
@@ -271,6 +298,15 @@ class Gen2Controller:
         self._on_status = on_status
         self._on_move_status = on_move_status
         self._on_feedback = on_feedback
+        # (desired_deg, actual_deg, error_deg) while a trajectory runs, and
+        # its outcome once it ends. Both fire from the control thread.
+        self._on_traj_done = on_traj_done or (lambda outcome: None)
+        self._on_traj_feedback = on_traj_feedback or (lambda d, a, e: None)
+        # Clock for trajectory timing; tests replace it to step time by hand.
+        self._now: Callable[[], float] = time.perf_counter
+        self._traj: Optional[TrajectorySpec] = None
+        self._traj_t0 = 0.0
+        self._traj_cancel = False
 
         self._sdk = None
         # Last "SDK .so not found/loadable" message, so it's logged once per
@@ -414,6 +450,8 @@ class Gen2Controller:
             was = self._mode
             if was is Mode.MOVING:
                 return False, "A joint move is in progress -- use abort_move."
+            if was is Mode.TRAJECTORY:
+                return False, "A trajectory is running -- cancel it (or use abort_move)."
             self._mode = Mode.IDLE
         if was is Mode.TORQUE or was is Mode.ENABLING:
             self._restore_position_mode()
@@ -441,7 +479,59 @@ class Gen2Controller:
         ).start()
         return True, "Move started."
 
+    def start_trajectory(self, spec: TrajectorySpec) -> tuple[bool, str]:
+        """Start tracking a joint trajectory (degrees). Only from IDLE, i.e. in
+        position mode -- torque control must be disabled first. The outcome
+        arrives through on_traj_done."""
+        reason = traj.validate(spec, self._cfg.n_joints)
+        if reason is not None:
+            return False, reason
+        cont = set(self._cfg.continuous_joints)
+        with self._state_lock:
+            if self._mode is not Mode.IDLE:
+                return False, f"Cannot run a trajectory while {self._mode.value}."
+            if not self._connected or self._last_position_deg is None:
+                return False, "No joint feedback yet."
+            current = list(self._last_position_deg)
+            spec = traj.prepend_start(traj.unwrap(spec, current, sorted(cont)), current)
+            start_err = [abs(wrap_deg(p - c)) if i in cont else abs(p - c)
+                         for i, (p, c) in enumerate(zip(spec.positions_deg[0], current))]
+            if max(start_err) > self._cfg.traj_start_tol_deg:
+                worst = start_err.index(max(start_err))
+                return False, (f"Trajectory starts {max(start_err):.1f} deg from the current "
+                               f"pose on joint {worst + 1} (allowed "
+                               f"{self._cfg.traj_start_tol_deg:.1f} deg).")
+            self._mode = Mode.TRAJECTORY
+            self._traj = spec
+            self._traj_cancel = False
+        try:
+            with self._sdk_lock:
+                self._sdk.erase_all_trajectories()
+                self._sdk.set_angular_control()
+        except Exception as exc:
+            with self._state_lock:
+                self._mode = Mode.IDLE
+                self._traj = None
+            return False, f"Could not start the trajectory: {exc}"
+        with self._state_lock:
+            self._traj_t0 = self._now()
+        self._on_move_status("MOVING")
+        self._log.info(f"Following a {len(spec.times)}-point trajectory "
+                       f"({spec.duration:.2f}s).")
+        return True, "Trajectory started."
+
+    def cancel_trajectory(self) -> bool:
+        """Ask the control loop to stop the running trajectory; the outcome
+        (ABORTED) arrives through on_traj_done on the next tick."""
+        with self._state_lock:
+            if self._mode is not Mode.TRAJECTORY:
+                return False
+            self._traj_cancel = True
+        return True
+
     def abort_move(self) -> tuple[bool, str]:
+        if self.cancel_trajectory():
+            return True, "Trajectory cancelled."
         with self._state_lock:
             moving = self._mode is Mode.MOVING
         if not moving:
@@ -604,6 +694,12 @@ class Gen2Controller:
                 self._mode = Mode.IDLE
         if was is Mode.MOVING:
             self._abort_move.set()
+        if was is Mode.TRAJECTORY:
+            # No SDK calls: the link is gone, and Gen2 velocity mode stops
+            # by itself once points stop arriving.
+            self._finish_trajectory(TrajectoryOutcome(
+                traj.PATH_TOLERANCE_VIOLATED, "ABORTED",
+                f"Arm connection lost mid-trajectory ({reason})."))
         self._log.error(f"Arm connection lost ({reason}) -- torque control DISABLED.")
         if self._ever_connected:
             self._restore_position_mode()
@@ -744,6 +840,11 @@ class Gen2Controller:
                 firmware_mode = None
                 if mode is Mode.TORQUE and self._tick % self._cfg.mode_check_every == 0:
                     firmware_mode = sdk.get_trajectory_torque_mode()
+                traj_outcome, traj_fb = None, None
+                if mode is Mode.TRAJECTORY:
+                    traj_outcome, traj_fb = self._trajectory_tick(
+                        sdk, pos, [kinova_velocity_to_deg_s(v, self._cfg.velocity_scale)
+                                   for v in vel])
         except (KinovaSdkError, OSError) as exc:
             self._consecutive_sdk_errors += 1
             if self._consecutive_sdk_errors >= self._cfg.sdk_error_disconnect_count:
@@ -757,6 +858,11 @@ class Gen2Controller:
                     f"{self._cfg.sdk_error_disconnect_count}): {exc}", 1.0)
             return
         self._consecutive_sdk_errors = 0
+
+        if traj_fb is not None:
+            self._on_traj_feedback(*traj_fb)
+        if traj_outcome is not None:
+            self._finish_trajectory(traj_outcome)
 
         if firmware_mode is not None and firmware_mode != 1:
             since = (time.perf_counter() - self._enabled_at
@@ -823,6 +929,83 @@ class Gen2Controller:
         elif age <= self._cfg.cmd_stale_warn_sec:
             self._cmd_stale_warned = False
         return age > self._cfg.cmd_timeout_sec
+
+    # ── Trajectory ────────────────────────────────────────────────────────────
+
+    def _trajectory_tick(self, sdk, pos: list[float], vel_deg_s: list[float]):
+        """One tracking step, called with _sdk_lock held. Sends this tick's
+        velocity command, or stops the arm and returns an outcome. Returns
+        (outcome or None, feedback tuple or None)."""
+        cfg = self._cfg
+        with self._state_lock:
+            spec, t0, cancel = self._traj, self._traj_t0, self._traj_cancel
+        if spec is None:
+            return None, None
+        n = cfg.n_joints
+        if cancel:
+            self._stop_velocity(sdk)
+            return TrajectoryOutcome(traj.SUCCESSFUL, "ABORTED", "Trajectory cancelled."), None
+
+        t = self._now() - t0
+        q_d, qd_d = traj.sample(spec, t)
+        cont = set(cfg.continuous_joints)
+        err = [wrap_deg(d - p) if i in cont else d - p
+               for i, (d, p) in enumerate(zip(q_d, pos))]
+        path_tol = spec.path_tol_deg or [cfg.traj_path_tol_deg] * n
+        goal_tol = spec.goal_tol_deg or [cfg.traj_goal_tol_deg] * n
+        goal_time_tol = (cfg.traj_goal_time_tol_s if spec.goal_time_tol_s is None
+                         else spec.goal_time_tol_s)
+
+        if t <= spec.duration:
+            bad = [i for i in range(n) if abs(err[i]) > path_tol[i]]
+            if bad:
+                self._stop_velocity(sdk)
+                return TrajectoryOutcome(
+                    traj.PATH_TOLERANCE_VIOLATED, "ABORTED",
+                    f"Path tolerance violated at t={t:.2f}s on joint(s) "
+                    f"{[i + 1 for i in bad]}: error (deg) "
+                    f"{[round(err[i], 1) for i in bad]}."), None
+        else:
+            settled = (all(abs(err[i]) <= goal_tol[i] for i in range(n))
+                       and all(abs(v) <= cfg.traj_stopped_vel_deg_s for v in vel_deg_s))
+            if settled:
+                self._stop_velocity(sdk)
+                return TrajectoryOutcome(traj.SUCCESSFUL, "SUCCEEDED",
+                                         "Trajectory finished."), None
+            if t > spec.duration + goal_time_tol:
+                self._stop_velocity(sdk)
+                return TrajectoryOutcome(
+                    traj.GOAL_TOLERANCE_VIOLATED, "ABORTED",
+                    f"Not within goal tolerance {goal_time_tol:.2f}s after the "
+                    f"trajectory ended: error (deg) {[round(e, 1) for e in err]}."), None
+
+        cmd = [max(-lim, min(lim, v + cfg.traj_kp * e))
+               for v, e, lim in zip(qd_d, err, cfg.traj_max_vel_deg_s)]
+        sdk.send_angular_velocity(cmd)
+        fb = None
+        if self._tick % cfg.traj_feedback_every == 0:
+            fb = (q_d, list(pos), err)
+        return None, fb
+
+    def _stop_velocity(self, sdk) -> None:
+        """Called with _sdk_lock held. Best effort: a failure here still ends
+        the trajectory, and velocity mode stops once points stop arriving."""
+        try:
+            sdk.send_angular_velocity([0.0] * self._cfg.n_joints)
+            sdk.erase_all_trajectories()
+        except Exception as exc:
+            self._log.warn(f"Stopping the trajectory: {exc}")
+
+    def _finish_trajectory(self, outcome: TrajectoryOutcome) -> None:
+        with self._state_lock:
+            if self._mode is Mode.TRAJECTORY:
+                self._mode = Mode.IDLE
+            self._traj = None
+        (self._log.info if outcome.error_code == traj.SUCCESSFUL
+         and outcome.move_status == "SUCCEEDED" else self._log.warn)(
+            f"Trajectory finished: {outcome.move_status} -- {outcome.message}")
+        self._on_move_status(outcome.move_status)
+        self._on_traj_done(outcome)
 
     # ── Joint move ────────────────────────────────────────────────────────────
 

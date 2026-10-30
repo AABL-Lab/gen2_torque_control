@@ -17,6 +17,9 @@ interface shape as gen3_torque_control, under a gen2_torque_control/ prefix:
   gen2_torque_control/gripper_command     ← std_srvs/SetBool (not supported yet)
   gen2_torque_control/zero_torque_sensors ← std_srvs/Trigger (candle pose only)
   gen2_torque_control/firmware_gravity_torque → JointState (effort = firmware gravity estimate)
+  gen2_arm_controller/follow_joint_trajectory ↔ control_msgs/FollowJointTrajectory action
+      (for MoveIt's simple controller manager; position mode only -- torque
+      control must be disabled. Tracked with streamed joint velocities.)
 
 Gravity compensation is done by the arm's firmware in torque mode, not by
 springcontroller -- run virtual_spring_node with add_gravity_compensation
@@ -43,14 +46,22 @@ import math
 import os
 import signal
 import sys
+import threading
 
 import rclpy
+from control_msgs.action import FollowJointTrajectory
+from rclpy.action import ActionServer, CancelResponse, GoalResponse
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Float64MultiArray, String
 from std_srvs.srv import SetBool, Trigger
+from trajectory_msgs.msg import JointTrajectoryPoint
 
+from gen2_torque_control import trajectory as traj
 from gen2_torque_control.controller import ControllerConfig, Feedback, Gen2Controller
+from gen2_torque_control.fjt_goal import goal_to_spec
 from gen2_torque_control.kinova_sdk import KinovaSdk, KinovaSdkLoadError, resolve_lib_dir
 from gen2_torque_control.ros_util import safe_publish
 
@@ -91,6 +102,14 @@ class Gen2TorqueControlNode(Node):
         # Empty int arrays can't be declared from a default; [-1] means none.
         self.declare_parameter("ignore_silent_joints", [-1])
         self.declare_parameter("velocity_scale", _DEFAULTS.velocity_scale)
+        self.declare_parameter("trajectory_action_ns", "gen2_arm_controller")
+        self.declare_parameter("traj_kp", _DEFAULTS.traj_kp)
+        self.declare_parameter("traj_max_vel_deg_s", _DEFAULTS.traj_max_vel_deg_s)
+        self.declare_parameter("traj_start_tol_deg", _DEFAULTS.traj_start_tol_deg)
+        self.declare_parameter("traj_path_tol_deg", _DEFAULTS.traj_path_tol_deg)
+        self.declare_parameter("traj_goal_tol_deg", _DEFAULTS.traj_goal_tol_deg)
+        self.declare_parameter("traj_goal_time_tol_s", _DEFAULTS.traj_goal_time_tol_s)
+        self.declare_parameter("traj_stopped_vel_deg_s", _DEFAULTS.traj_stopped_vel_deg_s)
 
         p = lambda name: self.get_parameter(name).value  # noqa: E731
         gravity_params = list(p("gravity_params"))
@@ -118,7 +137,15 @@ class Gen2TorqueControlNode(Node):
             candle_check_joints=list(p("candle_check_joints")),
             ignore_silent_joints=[j for j in p("ignore_silent_joints") if j >= 0],
             velocity_scale=p("velocity_scale"),
+            traj_kp=p("traj_kp"),
+            traj_max_vel_deg_s=list(p("traj_max_vel_deg_s")),
+            traj_start_tol_deg=p("traj_start_tol_deg"),
+            traj_path_tol_deg=p("traj_path_tol_deg"),
+            traj_goal_tol_deg=p("traj_goal_tol_deg"),
+            traj_goal_time_tol_s=p("traj_goal_time_tol_s"),
+            traj_stopped_vel_deg_s=p("traj_stopped_vel_deg_s"),
         )
+        self._config = config
         if config.ignore_silent_joints:
             self.get_logger().warn(
                 "ignore_silent_joints: joint(s) "
@@ -144,6 +171,24 @@ class Gen2TorqueControlNode(Node):
             on_status=self._publish_status,
             on_move_status=lambda s: self._publish(self._move_status_pub, String(data=s)),
             on_feedback=self._publish_feedback,
+            on_traj_done=self._traj_done,
+            on_traj_feedback=self._traj_feedback,
+        )
+
+        # One FollowJointTrajectory goal at a time. _traj_lock guards the
+        # active goal's state, which the controller's thread fills in.
+        self._traj_lock = threading.Lock()
+        self._traj_active = False
+        self._traj_event = threading.Event()
+        self._traj_outcome = None
+        self._traj_fb = None
+        self._action_server = ActionServer(
+            self, FollowJointTrajectory,
+            f"{p('trajectory_action_ns')}/follow_joint_trajectory",
+            execute_callback=self._execute_trajectory,
+            goal_callback=self._goal_cb,
+            cancel_callback=lambda goal_handle: CancelResponse.ACCEPT,
+            callback_group=ReentrantCallbackGroup(),
         )
 
         self.create_subscription(
@@ -201,6 +246,7 @@ class Gen2TorqueControlNode(Node):
     def destroy_node(self) -> None:
         """Callers must ignore SIGINT first (see main())."""
         self._controller.shutdown()
+        self._action_server.destroy()
         super().destroy_node()
 
     # ── Publishing ────────────────────────────────────────────────────────────
@@ -260,6 +306,85 @@ class Gen2TorqueControlNode(Node):
                             "(Robotiq 2F-85 via the wrist connector).")
         return response
 
+    # ── FollowJointTrajectory ─────────────────────────────────────────────────
+
+    def _goal_cb(self, goal_request) -> GoalResponse:
+        with self._traj_lock:
+            if self._traj_active:
+                self.get_logger().warn(
+                    "follow_joint_trajectory: a trajectory is already running; "
+                    "rejecting the new goal (cancel the running one first).")
+                return GoalResponse.REJECT
+            self._traj_active = True
+        return GoalResponse.ACCEPT
+
+    def _traj_done(self, outcome) -> None:
+        with self._traj_lock:
+            self._traj_outcome = outcome
+        self._traj_event.set()
+
+    def _traj_feedback(self, desired_deg, actual_deg, error_deg) -> None:
+        with self._traj_lock:
+            self._traj_fb = (desired_deg, actual_deg, error_deg)
+
+    def _execute_trajectory(self, goal_handle):
+        result = FollowJointTrajectory.Result()
+        try:
+            spec, code, message = goal_to_spec(
+                goal_handle.request, self._joint_names,
+                self._config.traj_path_tol_deg, self._config.traj_goal_tol_deg)
+            if spec is None:
+                return self._end_goal(goal_handle, result, "abort", code, message)
+            with self._traj_lock:
+                self._traj_outcome, self._traj_fb = None, None
+            self._traj_event.clear()
+            ok, message = self._controller.start_trajectory(spec)
+            if not ok:
+                return self._end_goal(goal_handle, result, "abort", traj.INVALID_GOAL, message)
+
+            cancel_sent = False
+            while not self._traj_event.wait(0.1):
+                if goal_handle.is_cancel_requested and not cancel_sent:
+                    cancel_sent = True
+                    self._controller.cancel_trajectory()
+                with self._traj_lock:
+                    fb, self._traj_fb = self._traj_fb, None
+                if fb is not None:
+                    goal_handle.publish_feedback(self._feedback_msg(*fb))
+                if not self.context.ok():
+                    self._controller.cancel_trajectory()
+                    return self._end_goal(goal_handle, result, "abort",
+                                          traj.PATH_TOLERANCE_VIOLATED, "Shutting down.")
+            with self._traj_lock:
+                outcome = self._traj_outcome
+            if goal_handle.is_cancel_requested:
+                return self._end_goal(goal_handle, result, "canceled",
+                                      traj.SUCCESSFUL, outcome.message)
+            how = ("succeed" if outcome.error_code == traj.SUCCESSFUL
+                   and outcome.move_status == "SUCCEEDED" else "abort")
+            return self._end_goal(goal_handle, result, how,
+                                  outcome.error_code, outcome.message)
+        finally:
+            with self._traj_lock:
+                self._traj_active = False
+
+    def _end_goal(self, goal_handle, result, how: str, code: int, message: str):
+        result.error_code = code
+        result.error_string = message
+        getattr(goal_handle, how)()
+        if how != "succeed":
+            self.get_logger().warn(f"follow_joint_trajectory {how}: {message}")
+        return result
+
+    def _feedback_msg(self, desired_deg, actual_deg, error_deg):
+        fb = FollowJointTrajectory.Feedback()
+        fb.header.stamp = self.get_clock().now().to_msg()
+        fb.joint_names = list(self._joint_names)
+        fb.desired = JointTrajectoryPoint(positions=[math.radians(x) for x in desired_deg])
+        fb.actual = JointTrajectoryPoint(positions=[math.radians(x) for x in actual_deg])
+        fb.error = JointTrajectoryPoint(positions=[math.radians(x) for x in error_deg])
+        return fb
+
     @staticmethod
     def _trigger(fn):
         def cb(request, response):
@@ -275,8 +400,12 @@ def main(args=None) -> None:
               file=sys.stderr)
     rclpy.init(args=args)
     node = Gen2TorqueControlNode()
+    # Multi-threaded: the trajectory action's execute callback blocks until
+    # the trajectory ends, and services must keep answering meanwhile.
+    executor = MultiThreadedExecutor()
+    executor.add_node(node)
     try:
-        rclpy.spin(node)
+        executor.spin()
     except KeyboardInterrupt:
         pass
     finally:
