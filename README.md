@@ -16,8 +16,9 @@ the Gen3 through `gen3_torque_control`.
   admittance controller wrapped around the position controller.
 - **Gravity compensation is done by the arm's firmware.** A zero command
   holds the arm. Run `virtual_spring_node` with `add_gravity_compensation:=false`.
-- The gripper (Robotiq 2F-85 on a custom adaptor) is not controlled yet.
-  `gripper_command` returns `success=False`.
+- The gripper (Robotiq 2F-85 on a custom adaptor) is driven over its own
+  RS-485 link (FTDI USB-RS485 cable), not the Kinova SDK -- see
+  [Gripper](#gripper).
 
 ## Interface
 
@@ -33,7 +34,9 @@ the Gen3 through `gen3_torque_control`.
 | `gen2_torque_control/clear_faults` | `Trigger` | restarts the SDK control API (Gen2 has no fault-clear call) |
 | `gen2_torque_control/zero_torque_sensors` | `Trigger` | candle pose only (joints 1–6 at π ± 0.09 rad; joint 7 is vertical there, so it isn't checked), and only once the arm has been still for 1 s: velocities < 0.3°/s, joints 1–6 within 0.1°, joint torques varying < 0.3 N·m. Catches zeroing while the arm still rings after a move, or while a loose base is still rocking. It doesn't catch a base that has settled at a tilt. |
 | `gen2_torque_control/firmware_gravity_torque` | `JointState` (effort) | firmware's own gravity-torque estimate, 10 Hz |
-| `gen2_torque_control/gripper_command` | `SetBool` | not supported yet |
+| `gen2_torque_control/gripper_command` | `SetBool` | true = close, false = open; returns once the move starts. Refused until activated |
+| `gen2_torque_control/gripper_activate` | `Trigger` | starts activation in the background -- **the jaws sweep fully open and closed** |
+| `gen2_torque_control/gripper_status` | `String` (JSON) | every `gripper_poll_sec` (0.5 s): `connected`, `activated`, `activating`, `object`, `position` (0 open..255 closed), `fault`, `error` |
 
 ### Key parameters
 
@@ -72,7 +75,13 @@ the Gen3 through `gen3_torque_control`.
    sudo cp ~/sandbox/src/gen2_torque_control/udev/10-kinova-arm.rules /etc/udev/rules.d/
    sudo udevadm control --reload-rules && sudo udevadm trigger
    ```
-   Then unplug/replug the arm's USB.
+   Then unplug/replug the arm's USB. For the gripper's RS-485 cable, also:
+   ```
+   sudo cp ~/sandbox/src/gen2_torque_control/udev/11-robotiq-2f85.rules /etc/udev/rules.d/
+   sudo udevadm control --reload-rules && sudo udevadm trigger
+   ```
+   That creates `/dev/robotiq_2f85` (group `plugdev`). The rule is keyed to
+   this cable's serial number (`FT3N9L3L`); edit it for another cable.
 2. Build and re-source:
    ```
    colcon build --packages-select gen2_torque_control
@@ -116,6 +125,27 @@ the Gen3 through `gen3_torque_control`.
 7. **Sign checks.**
    - Command +1 N·m on one joint: does `effort` go positive?
    - Compare `velocity` with d(position)/dt to confirm `velocity_scale`.
+
+## Gripper
+
+The Robotiq 2F-85 talks Modbus RTU (115200 baud, slave id 9) on its own
+RS-485 cable, so it works whether or not torque control is on.
+
+- Parameters:
+  - `gripper_port`: default `/dev/robotiq_2f85`; launch argument `gripper_port:=''` = no gripper.
+  - `gripper_speed`, `gripper_force`: 0..255, default 128 / 64.
+  - `gripper_baud`, `gripper_slave_id`, `gripper_poll_sec`.
+- After every gripper power-up it must be **activated** once. Activation
+  sweeps the jaws through their full travel, so keep hands and objects clear:
+  ```
+  ros2 service call /gen2_torque_control/gripper_activate std_srvs/srv/Trigger
+  ros2 topic echo --once /gen2_torque_control/gripper_status
+  ros2 service call /gen2_torque_control/gripper_command std_srvs/srv/SetBool "{data: true}"   # close
+  ```
+- An unplugged or unpowered gripper only logs one warning and shows
+  `connected: false` in `gripper_status`; the arm side is unaffected.
+- The driver (`robotiq_2f.py`) is written from Robotiq's published register
+  map; nothing from the ROS 1 `robotiq_85_gripper` package is used.
 
 ## Arm configuration (robot type)
 
@@ -162,7 +192,7 @@ Kinova's GUI tool (firmware updates, arm type, factory reset) only supports Ubun
 ## Tests
 
 ```
-python3 -m pytest test/test_controller.py test/test_kinova_sdk_layout.py test/test_lib_lookup.py test/test_torque_switch.py
+python3 -m pytest test/test_controller.py test/test_kinova_sdk_layout.py test/test_lib_lookup.py test/test_torque_switch.py test/test_robotiq_2f.py
 ```
 
 These run against a fake SDK, with no arm and no ROS graph. The layout test

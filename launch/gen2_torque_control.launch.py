@@ -24,6 +24,7 @@ def _bridge_node(context, *args, **kwargs):
             "gravity_payload": LaunchConfiguration("gravity_payload"),
             "ignore_silent_joints": LaunchConfiguration("ignore_silent_joints"),
             "torque_robot_protection": LaunchConfiguration("torque_robot_protection"),
+            "gripper_port": LaunchConfiguration("gripper_port"),
         }],
         remappings=[
             ("joint_states", "/gen2/joint_states_lowlevel"),
@@ -55,5 +56,9 @@ def generate_launch_description():
             description="SetTorqueRobotProtection level applied on enable; -1 = don't set "
                         "(firmware's own). Choose with torque_switch_probe.py "
                         "--robot-protection."),
+        DeclareLaunchArgument(
+            "gripper_port", default_value="/dev/robotiq_2f85",
+            description="Serial port of the Robotiq 2F-85's RS-485 adapter "
+                        "(udev/11-robotiq-2f85.rules); '' = no gripper."),
         OpaqueFunction(function=_bridge_node),
     ])

@@ -14,7 +14,9 @@ interface shape as gen3_torque_control, under a gen2_torque_control/ prefix:
   gen2_torque_control/move_status         → String IDLE/MOVING/SUCCEEDED/ABORTED/TIMEOUT/FAILED: …
   gen2_torque_control/abort_move          ← std_srvs/Trigger
   gen2_torque_control/clear_faults        ← std_srvs/Trigger (restarts the control API)
-  gen2_torque_control/gripper_command     ← std_srvs/SetBool (not supported yet)
+  gen2_torque_control/gripper_command     ← std_srvs/SetBool (true = close)
+  gen2_torque_control/gripper_activate    ← std_srvs/Trigger (jaws sweep open/closed)
+  gen2_torque_control/gripper_status      → String JSON, gripper_poll_sec
   gen2_torque_control/zero_torque_sensors ← std_srvs/Trigger (candle pose only)
   gen2_torque_control/firmware_gravity_torque → JointState (effort = firmware gravity estimate)
 
@@ -39,6 +41,7 @@ Service calls:
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import signal
@@ -51,6 +54,8 @@ from std_msgs.msg import Float64MultiArray, String
 from std_srvs.srv import SetBool, Trigger
 
 from gen2_torque_control.controller import ControllerConfig, Feedback, Gen2Controller
+from gen2_torque_control.gripper import GripperManager
+from gen2_torque_control.robotiq_2f import DEFAULT_SLAVE_ID, Robotiq2F
 from gen2_torque_control.kinova_sdk import KinovaSdk, KinovaSdkLoadError, resolve_lib_dir
 from gen2_torque_control.ros_util import safe_publish
 
@@ -91,6 +96,15 @@ class Gen2TorqueControlNode(Node):
         # Empty int arrays can't be declared from a default; [-1] means none.
         self.declare_parameter("ignore_silent_joints", [-1])
         self.declare_parameter("velocity_scale", _DEFAULTS.velocity_scale)
+        # Robotiq 2F-85 on its own RS-485 link (USB-RS485 adapter), not the
+        # Kinova SDK. udev/11-robotiq-2f85.rules makes /dev/robotiq_2f85.
+        # "" = no gripper.
+        self.declare_parameter("gripper_port", "/dev/robotiq_2f85")
+        self.declare_parameter("gripper_baud", 115200)
+        self.declare_parameter("gripper_slave_id", DEFAULT_SLAVE_ID)
+        self.declare_parameter("gripper_speed", 128)  # 0..255
+        self.declare_parameter("gripper_force", 64)   # 0..255
+        self.declare_parameter("gripper_poll_sec", 0.5)
 
         p = lambda name: self.get_parameter(name).value  # noqa: E731
         gravity_params = list(p("gravity_params"))
@@ -161,6 +175,22 @@ class Gen2TorqueControlNode(Node):
         self.create_service(Trigger, "gen2_torque_control/zero_torque_sensors",
                             self._trigger(self._controller.zero_torque_sensors))
         self.create_service(SetBool, "gen2_torque_control/gripper_command", self._gripper_cb)
+        self.create_service(Trigger, "gen2_torque_control/gripper_activate",
+                            self._gripper_activate_cb)
+        self._gripper = None
+        gripper_port = p("gripper_port")
+        if gripper_port:
+            self._gripper_status_pub = self.create_publisher(
+                String, "gen2_torque_control/gripper_status", 10)
+            self._gripper = GripperManager(
+                Robotiq2F(gripper_port, p("gripper_baud"), p("gripper_slave_id")),
+                speed=p("gripper_speed"), force=p("gripper_force"),
+                poll_sec=p("gripper_poll_sec"), log=self.get_logger(),
+                on_status=lambda d: self._publish(
+                    self._gripper_status_pub, String(data=json.dumps(d))),
+            )
+            self._gripper.start()
+            self.get_logger().info(f"Gripper: Robotiq 2F-85 on {gripper_port}.")
 
         # Keeps status publishing even while disconnected (no control-loop
         # feedback ticks then), so virtual_spring_node's liveness check and
@@ -200,6 +230,8 @@ class Gen2TorqueControlNode(Node):
 
     def destroy_node(self) -> None:
         """Callers must ignore SIGINT first (see main())."""
+        if self._gripper is not None:
+            self._gripper.stop()
         self._controller.shutdown()
         super().destroy_node()
 
@@ -255,9 +287,17 @@ class Gen2TorqueControlNode(Node):
             self.get_logger().warn(f"move_to_joint_angles: {message} Ignoring.")
 
     def _gripper_cb(self, request: SetBool.Request, response: SetBool.Response):
-        response.success = False
-        response.message = ("Gripper control is not supported on the Gen2 yet "
-                            "(Robotiq 2F-85 via the wrist connector).")
+        if self._gripper is None:
+            response.success, response.message = False, "No gripper (gripper_port is empty)."
+        else:
+            response.success, response.message = self._gripper.command(request.data)
+        return response
+
+    def _gripper_activate_cb(self, request: Trigger.Request, response: Trigger.Response):
+        if self._gripper is None:
+            response.success, response.message = False, "No gripper (gripper_port is empty)."
+        else:
+            response.success, response.message = self._gripper.request_activate()
         return response
 
     @staticmethod
