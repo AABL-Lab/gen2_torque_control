@@ -109,7 +109,8 @@ class Gen2TorqueControlNode(Node):
         self.declare_parameter("traj_path_tol_deg", _DEFAULTS.traj_path_tol_deg)
         self.declare_parameter("traj_goal_tol_deg", _DEFAULTS.traj_goal_tol_deg)
         self.declare_parameter("traj_goal_time_tol_s", _DEFAULTS.traj_goal_time_tol_s)
-        self.declare_parameter("traj_stopped_vel_deg_s", _DEFAULTS.traj_stopped_vel_deg_s)
+        self.declare_parameter("traj_settle_window_s", _DEFAULTS.traj_settle_window_s)
+        self.declare_parameter("traj_settle_range_deg", _DEFAULTS.traj_settle_range_deg)
 
         p = lambda name: self.get_parameter(name).value  # noqa: E731
         gravity_params = list(p("gravity_params"))
@@ -143,7 +144,8 @@ class Gen2TorqueControlNode(Node):
             traj_path_tol_deg=p("traj_path_tol_deg"),
             traj_goal_tol_deg=p("traj_goal_tol_deg"),
             traj_goal_time_tol_s=p("traj_goal_time_tol_s"),
-            traj_stopped_vel_deg_s=p("traj_stopped_vel_deg_s"),
+            traj_settle_window_s=p("traj_settle_window_s"),
+            traj_settle_range_deg=p("traj_settle_range_deg"),
         )
         self._config = config
         if config.ignore_silent_joints:

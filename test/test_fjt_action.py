@@ -3,6 +3,7 @@ end through rclpy with the fake SDK (KinovaSdk is replaced before the node
 starts, so no real arm or USB SDK is ever touched)."""
 
 import math
+import os
 import time
 
 import pytest
@@ -83,12 +84,32 @@ class RealSdkUsed(Exception):
     pass
 
 
+def assert_isolated_graph(seconds=1.5):
+    """Refuse to run if anything else is visible on this ROS graph: these
+    tests send real action goals, and a live gen2_torque_control node on the
+    same domain would receive them (conftest.py sets a private domain)."""
+    probe = rclpy.create_node("fjt_isolation_probe")
+    end = time.monotonic() + seconds
+    others = set()
+    while time.monotonic() < end:
+        rclpy.spin_once(probe, timeout_sec=0.1)
+        others = {n for n in probe.get_node_names() if n != "fjt_isolation_probe"}
+        if others:
+            break
+    probe.destroy_node()
+    if others:
+        rclpy.shutdown()
+        pytest.fail(f"Other ROS nodes visible on domain {os.environ.get('ROS_DOMAIN_ID')}: "
+                    f"{sorted(others)} -- refusing to send action goals.", pytrace=False)
+
+
 @pytest.fixture
 def running_node(monkeypatch):
     sdk = FakeSdk()
     sdk.integrate_dt = 0.01          # the 100 Hz loop "moves" the fake arm
     monkeypatch.setattr(node_mod, "KinovaSdk", lambda lib_dir=None: sdk)
     rclpy.init()
+    assert_isolated_graph()
     node = node_mod.Gen2TorqueControlNode()
     assert isinstance(node._controller._sdk, FakeSdk)
     client_node = rclpy.create_node("fjt_test_client")

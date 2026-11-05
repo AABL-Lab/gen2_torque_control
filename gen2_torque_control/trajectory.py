@@ -106,6 +106,18 @@ def prepend_start(spec: TrajectorySpec, current_deg: Sequence[float]) -> Traject
     )
 
 
+def peak_speeds(spec: TrajectorySpec, dt: float = 0.01) -> list[float]:
+    """Each joint's largest |planned velocity| [deg/s], from the interpolated
+    trajectory (so Hermite overshoot between points counts too)."""
+    n = len(spec.positions_deg[0])
+    peak = [0.0] * n
+    steps = max(1, int(math.ceil(spec.duration / dt)))
+    for k in range(steps + 1):
+        _, vel = sample(spec, min(k * dt, spec.duration - 1e-9))
+        peak = [max(p, abs(v)) for p, v in zip(peak, vel)]
+    return peak
+
+
 def sample(spec: TrajectorySpec, t: float) -> tuple[list[float], list[float]]:
     """Desired (position, velocity) at time t. Cubic Hermite between points
     when velocities are given, linear otherwise; holds the last point (zero

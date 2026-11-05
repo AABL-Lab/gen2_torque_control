@@ -209,8 +209,11 @@ class ControllerConfig:
     traj_path_tol_deg: float = 10.0
     traj_goal_tol_deg: float = 2.0
     traj_goal_time_tol_s: float = 1.0
-    # "Stopped" at the goal: every joint slower than this.
-    traj_stopped_vel_deg_s: float = 0.5
+    # "Stopped" at the goal: over the last traj_settle_window_s, every joint
+    # moved less than traj_settle_range_deg. Judged from positions -- the
+    # Gen2's velocity reading is too noisy for a sub-deg/s threshold.
+    traj_settle_window_s: float = 0.25
+    traj_settle_range_deg: float = 0.2
     # on_traj_feedback every Nth control tick (10 Hz at 100 Hz).
     traj_feedback_every: int = 10
 
@@ -307,6 +310,8 @@ class Gen2Controller:
         self._traj: Optional[TrajectorySpec] = None
         self._traj_t0 = 0.0
         self._traj_cancel = False
+        # (t, pos_deg) since the trajectory's end, for the settle check.
+        self._traj_settle: collections.deque = collections.deque()
 
         self._sdk = None
         # Last "SDK .so not found/loadable" message, so it's logged once per
@@ -500,8 +505,14 @@ class Gen2Controller:
                 worst = start_err.index(max(start_err))
                 return False, (f"Trajectory starts {max(start_err):.1f} deg from the current "
                                f"pose on joint {worst + 1} (allowed "
-                               f"{self._cfg.traj_start_tol_deg:.1f} deg).")
+                               f"{self._cfg.traj_start_tol_deg:.1f} deg). Leave the start "
+                               "out instead: give only points with time_from_start > 0 and "
+                               "it starts from wherever the arm is.")
+            too_fast = self._speed_violation(spec)
+            if too_fast is not None:
+                return False, too_fast
             self._mode = Mode.TRAJECTORY
+            self._traj_settle.clear()
             self._traj = spec
             self._traj_cancel = False
         try:
@@ -519,6 +530,22 @@ class Gen2Controller:
         self._log.info(f"Following a {len(spec.times)}-point trajectory "
                        f"({spec.duration:.2f}s).")
         return True, "Trajectory started."
+
+    def _speed_violation(self, spec: TrajectorySpec) -> Optional[str]:
+        """Why the plan is too fast for traj_max_vel_deg_s, or None. Tracking
+        clamps to that limit, so a faster plan would only fall behind and
+        abort mid-way -- reject it up front with the duration it needs."""
+        peaks = traj.peak_speeds(spec)
+        ratios = [p / lim for p, lim in zip(peaks, self._cfg.traj_max_vel_deg_s)]
+        worst = max(range(len(ratios)), key=lambda i: ratios[i])
+        if ratios[worst] <= 1.0 + 1e-6:
+            return None
+        return (f"Trajectory too fast: joint {worst + 1} would need {peaks[worst]:.1f} deg/s, "
+                f"above its {self._cfg.traj_max_vel_deg_s[worst]:.1f} deg/s limit "
+                f"(traj_max_vel_deg_s). It lasts {spec.duration:.2f}s; stretched evenly it "
+                f"needs at least {spec.duration * ratios[worst]:.2f}s. Retime it (MoveIt: "
+                "lower velocity scaling) or use gen2_send_joint_goal, which picks a safe "
+                "duration.")
 
     def cancel_trajectory(self) -> bool:
         """Ask the control loop to stop the running trajectory; the outcome
@@ -966,18 +993,41 @@ class Gen2Controller:
                     f"{[i + 1 for i in bad]}: error (deg) "
                     f"{[round(err[i], 1) for i in bad]}."), None
         else:
-            settled = (all(abs(err[i]) <= goal_tol[i] for i in range(n))
-                       and all(abs(v) <= cfg.traj_stopped_vel_deg_s for v in vel_deg_s))
-            if settled:
+            window = self._traj_settle
+            window.append((t, list(pos)))
+            while window and window[0][0] < t - cfg.traj_settle_window_s:
+                window.popleft()
+            spanned = t - window[0][0] >= cfg.traj_settle_window_s - 1e-9 or \
+                t - spec.duration >= cfg.traj_settle_window_s
+            moved = [max(p[i] for _, p in window) - min(p[i] for _, p in window)
+                     for i in range(n)]
+            in_tol = all(abs(err[i]) <= goal_tol[i] for i in range(n))
+            stopped = spanned and all(m <= cfg.traj_settle_range_deg for m in moved)
+            if in_tol and stopped:
                 self._stop_velocity(sdk)
                 return TrajectoryOutcome(traj.SUCCESSFUL, "SUCCEEDED",
                                          "Trajectory finished."), None
             if t > spec.duration + goal_time_tol:
                 self._stop_velocity(sdk)
+                reasons = []
+                if not in_tol:
+                    bad = [i for i in range(n) if abs(err[i]) > goal_tol[i]]
+                    reasons.append(
+                        f"joint(s) {[i + 1 for i in bad]} outside the goal tolerance: error "
+                        f"(deg) {[round(err[i], 2) for i in bad]}, allowed "
+                        f"{[round(goal_tol[i], 2) for i in bad]}")
+                if not stopped:
+                    moving = [i for i in range(n) if moved[i] > cfg.traj_settle_range_deg]
+                    reasons.append(
+                        f"joint(s) {[i + 1 for i in moving]} still moving: "
+                        f"{[round(moved[i], 2) for i in moving]} deg in the last "
+                        f"{cfg.traj_settle_window_s:.2f}s (allowed "
+                        f"{cfg.traj_settle_range_deg:.2f})")
                 return TrajectoryOutcome(
                     traj.GOAL_TOLERANCE_VIOLATED, "ABORTED",
-                    f"Not within goal tolerance {goal_time_tol:.2f}s after the "
-                    f"trajectory ended: error (deg) {[round(e, 1) for e in err]}."), None
+                    f"Not settled {goal_time_tol:.2f}s after the trajectory ended: "
+                    + "; ".join(reasons) + f". Final error (deg) "
+                    f"{[round(e, 2) for e in err]}."), None
 
         cmd = [max(-lim, min(lim, v + cfg.traj_kp * e))
                for v, e, lim in zip(qd_d, err, cfg.traj_max_vel_deg_s)]

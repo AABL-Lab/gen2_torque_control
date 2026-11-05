@@ -139,10 +139,78 @@ def test_tracks_and_succeeds():
 
 
 def test_velocity_clamped():
-    ctrl, sdk, clock, _, _, _ = make(traj_max_vel_deg_s=[5.0] * 7, traj_path_tol_deg=90.0)
-    ctrl.start_trajectory(ramp(delta=40.0, duration=1.0))
-    run(ctrl, clock, 0.5)
-    assert max(abs(v) for v in sdk.last_velocity_cmd) <= 5.0 + 1e-9
+    # The plan itself is within the 5 deg/s limit (peak 3.75), but the arm
+    # doesn't move, so the position-error term pushes the command past it.
+    ctrl, sdk, clock, _, _, _ = make(integrate=False, traj_max_vel_deg_s=[5.0] * 7,
+                                     traj_path_tol_deg=90.0)
+    ok, msg = ctrl.start_trajectory(ramp(delta=2.0, duration=1.0))
+    assert ok, msg
+    peak = 0.0
+    for _ in range(90):
+        clock.t += DT
+        ctrl.step()
+        peak = max(peak, max(abs(v) for v in sdk.last_velocity_cmd))
+    assert peak == pytest.approx(5.0)       # hit the limit, never above it
+
+
+def test_too_fast_plan_rejected_with_needed_duration():
+    ctrl, sdk, _, _, _, _ = make()
+    # ramp()'s cosine-velocity profile peaks at 2 x 40/1 = 80 deg/s on joint 2;
+    # limit 36, so it needs at least 80/36 x 1 s = 2.22 s
+    ok, msg = ctrl.start_trajectory(ramp(delta=40.0, duration=1.0))
+    assert not ok
+    assert "joint 2" in msg and "80.0 deg/s" in msg and "36.0 deg/s" in msg
+    assert "at least 2.22s" in msg
+    assert ctrl._mode is Mode.IDLE and "send_angular_velocity" not in sdk.calls
+
+
+def test_settles_short_of_target_inside_tolerance():
+    """The arm stops ~0.6 deg short (gravity vs. a velocity deadband, like
+    joint 2 on hardware): inside the 2 deg tolerance and not moving, so it
+    succeeds -- it used to abort on the noisy velocity reading."""
+
+    class DeadbandSdk(FakeSdk):
+        def send_angular_velocity(self, v):
+            super().send_angular_velocity([0.0 if abs(x) < 3.0 else x for x in v])
+
+    sdk = DeadbandSdk()
+    sdk.integrate_dt = DT
+    done = []
+    ctrl = Gen2Controller(lambda: sdk, ControllerConfig(), ListLog(), lambda e: None,
+                          lambda s: None, lambda f: None, on_traj_done=done.append)
+    assert ctrl._connect()
+    clock = Clock()
+    ctrl._now = clock
+    ctrl.step()
+    assert ctrl.start_trajectory(ramp())[0]
+    run(ctrl, clock, 4.0)
+    assert done and done[-1].move_status == "SUCCEEDED", done
+    assert 0.1 < abs(sdk.position[1] - 200.0) < 2.0       # really did stop short
+
+
+def test_timeout_message_names_moving_joint():
+    class JitterSdk(FakeSdk):
+        def get_angular_position(self):
+            self._flip = not getattr(self, "_flip", False)
+            pos = super().get_angular_position()
+            pos[3] += 0.4 if self._flip else -0.4         # joint 4 rattles +/-0.4 deg
+            return pos
+
+    sdk = JitterSdk()
+    sdk.integrate_dt = DT
+    done = []
+    ctrl = Gen2Controller(lambda: sdk, ControllerConfig(traj_goal_time_tol_s=0.5), ListLog(),
+                          lambda e: None, lambda s: None, lambda f: None,
+                          on_traj_done=done.append)
+    assert ctrl._connect()
+    clock = Clock()
+    ctrl._now = clock
+    ctrl.step()
+    assert ctrl.start_trajectory(ramp())[0]
+    run(ctrl, clock, 3.0)
+    assert done and done[-1].error_code == traj.GOAL_TOLERANCE_VIOLATED
+    assert "still moving" in done[-1].message and "[4]" in done[-1].message
+    assert "outside the goal tolerance" not in done[-1].message
 
 
 def test_rejects_far_start():
@@ -172,8 +240,8 @@ def test_enable_disable_and_move_refused_while_running():
 
 def test_path_tolerance_abort_when_arm_does_not_move():
     ctrl, sdk, clock, moves, done, _ = make(integrate=False)
-    ctrl.start_trajectory(ramp(delta=30.0, duration=1.0))
-    run(ctrl, clock, 1.0)
+    assert ctrl.start_trajectory(ramp(delta=30.0, duration=2.0))[0]
+    run(ctrl, clock, 2.0)
     assert done and done[-1].error_code == traj.PATH_TOLERANCE_VIOLATED
     assert "joint(s) [2]" in done[-1].message
     assert moves[-1] == "ABORTED" and ctrl._mode is Mode.IDLE
@@ -184,9 +252,10 @@ def test_goal_tolerance_timeout():
     # The arm lags behind but stays inside path tolerance; it never settles.
     ctrl, sdk, clock, _, done, _ = make(integrate=False, traj_path_tol_deg=50.0,
                                         traj_goal_time_tol_s=0.3)
-    ctrl.start_trajectory(ramp(delta=20.0, duration=1.0))
-    run(ctrl, clock, 1.5)
+    assert ctrl.start_trajectory(ramp(delta=20.0, duration=2.0))[0]
+    run(ctrl, clock, 2.5)
     assert done and done[-1].error_code == traj.GOAL_TOLERANCE_VIOLATED
+    assert "outside the goal tolerance" in done[-1].message and "[2]" in done[-1].message
 
 
 def test_cancel_stops_and_reports_aborted():

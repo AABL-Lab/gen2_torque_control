@@ -51,25 +51,47 @@ the goal is aborted with a message saying so.
   the arm stops.
 - Continuous joints (1, 3, 5, 7) are unwrapped so the plan starts at the
   equivalent angle nearest the arm and never unwinds a full turn.
-- The first point must be within `traj_start_tol_deg` (3°) of the arm. A
-  goal whose first point is later than t = 0 starts from the current pose.
+- **Start state: you don't have to give it.** A goal whose first point is
+  later than t = 0 starts from wherever the arm is (as in
+  joint_trajectory_controller). If the first point *is* at t = 0, it must be
+  within `traj_start_tol_deg` (3°) of the arm.
+- **Too-fast plans are rejected up front** (`INVALID_GOAL`), with the joint,
+  the speed it would need, its limit (`traj_max_vel_deg_s`) and the minimum
+  duration that would work. Tracking clamps to those limits, so a faster plan
+  would only fall behind and abort part-way.
+- **Done** when, after the plan's end, every joint is within the goal
+  tolerance (default 2°) *and* has moved less than `traj_settle_range_deg`
+  (0.2°) over the last `traj_settle_window_s` (0.25 s). "Stopped" is judged
+  from positions: the Gen2's velocity reading is too noisy for a sub-deg/s
+  threshold (an earlier version aborted on it with the arm already in
+  tolerance).
 - Aborts: any joint further than the path tolerance from the plan
-  (`PATH_TOLERANCE_VIOLATED`, default 10°), not settled within the goal
-  tolerance (2°) `goal_time_tolerance` after the end (`GOAL_TOLERANCE_VIOLATED`,
-  default 1 s), connection lost. Goal tolerances in the action goal override
-  the defaults (0 = default, negative = don't check, as in
-  joint_trajectory_controller).
+  (`PATH_TOLERANCE_VIOLATED`, default 10°); not done `goal_time_tolerance`
+  (default 1 s) after the end (`GOAL_TOLERANCE_VIOLATED` — the message says
+  which joints were out of tolerance and which were still moving); connection
+  lost. Goal tolerances in the action goal override the defaults (0 =
+  default, negative = don't check, as in joint_trajectory_controller).
 - Cancel (action cancel, or the `abort_move` service) sends a zero velocity
   and erases the firmware's trajectory queue.
 - One goal at a time; a second goal is rejected while one runs.
 
-First test on the arm: torque disabled, a 10° move of one joint over 3 s,
-hand on the E-STOP:
+**Sending a move by hand: `gen2_send_joint_goal`.** It reads the current
+joint positions, builds a smooth (minimum-jerk) plan to the target, and picks
+a duration keeping every joint at or under half its speed limit
+(`--speed-fraction`), or uses `--duration`. Continuous joints take the short
+way round. Ctrl-C cancels the goal. Torque control disabled, hand on the
+E-STOP:
 
 ```
-ros2 action send_goal /gen2_arm_controller/follow_joint_trajectory \
-  control_msgs/action/FollowJointTrajectory "{trajectory: {joint_names: [j2s7s300_joint_1, j2s7s300_joint_2, j2s7s300_joint_3, j2s7s300_joint_4, j2s7s300_joint_5, j2s7s300_joint_6, j2s7s300_joint_7], points: [{positions: [<current 7 angles, rad>], time_from_start: {sec: 0}}, {positions: [<same, joint 7 + 0.17>], time_from_start: {sec: 3}}]}}" --feedback
+# joint 7 by +10 deg, everything else stays put
+ros2 run gen2_torque_control gen2_send_joint_goal --deg --delta 7=10
+# absolute target in rad ('-' keeps a joint), over 6 s
+ros2 run gen2_torque_control gen2_send_joint_goal --joints 3.02 1.93 3.15 5.48 3.16 3.31 - --duration 6
 ```
+
+Raw `ros2 action send_goal` works too — give only the target point, with a
+`time_from_start` long enough for the move; the server starts from the
+current pose.
 
 ### Key parameters
 
@@ -204,7 +226,10 @@ python3 -m pytest test/test_controller.py test/test_kinova_sdk_layout.py test/te
 These run against a fake SDK, with no arm. The layout test compares the
 ctypes struct sizes against `sizeof()` from the real headers.
 `test_fjt_action.py` starts the node in-process (rclpy, no launch) with the
-SDK replaced by the fake, and drives the action server end to end.
+SDK replaced by the fake, and drives the action server end to end. It runs
+on a private `ROS_DOMAIN_ID` (set in `conftest.py`) and refuses to start if
+any other node is visible: on the default domain its goals would also reach
+a real gen2_torque_control node running on the same machine.
 `test/conftest.py` puts this source tree first on `sys.path`, so the tests
 check the code here even when a sourced workspace has an older install of
 the package on `PYTHONPATH`.

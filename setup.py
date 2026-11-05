@@ -35,6 +35,7 @@ setup(
     entry_points={
         'console_scripts': [
             'gen2_torque_node = gen2_torque_control.gen2_torque_control_node:main',
+            'gen2_send_joint_goal = gen2_torque_control.send_joint_goal:main',
         ],
     },
 )
