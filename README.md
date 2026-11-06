@@ -133,7 +133,9 @@ RS-485 cable, so it works whether or not torque control is on.
 
 - Parameters:
   - `gripper_port`: default `/dev/robotiq_2f85`; launch argument `gripper_port:=''` = no gripper.
-  - `gripper_speed`, `gripper_force`: 0..255, default 128 / 64.
+  - `gripper_speed`, `gripper_force`: 0..255, default 128 / 64; also launch
+    arguments, e.g. `ros2 launch gen2_torque_control gen2_torque_control.launch.py gripper_force:=30`.
+    Read once at startup.
   - `gripper_baud`, `gripper_slave_id`, `gripper_poll_sec`.
 - After every gripper power-up it must be **activated** once. Activation
   sweeps the jaws through their full travel, so keep hands and objects clear:
@@ -142,6 +144,12 @@ RS-485 cable, so it works whether or not torque control is on.
   ros2 topic echo --once /gen2_torque_control/gripper_status
   ros2 service call /gen2_torque_control/gripper_command std_srvs/srv/SetBool "{data: true}"   # close
   ```
+- A hum while holding an object is normal: the gripper keeps regulating
+  grip force (`gripper_status` shows `object (closing)` and a small
+  `current`). A lower `gripper_force` is quieter but grips less firmly.
+- Use the launch file, not `ros2 run`: only the launch file puts the Kinova
+  SDK directory on `LD_LIBRARY_PATH`, and without it the arm fails to connect
+  (InitAPI 2002).
 - An unplugged or unpowered gripper only logs one warning and shows
   `connected: false` in `gripper_status`; the arm side is unaffected.
 - The driver (`robotiq_2f.py`) is written from Robotiq's published register

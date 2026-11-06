@@ -25,6 +25,10 @@ def _bridge_node(context, *args, **kwargs):
             "ignore_silent_joints": LaunchConfiguration("ignore_silent_joints"),
             "torque_robot_protection": LaunchConfiguration("torque_robot_protection"),
             "gripper_port": LaunchConfiguration("gripper_port"),
+            # int(): the node declares these as integers, and a launch
+            # argument is always a string.
+            "gripper_force": int(LaunchConfiguration("gripper_force").perform(context)),
+            "gripper_speed": int(LaunchConfiguration("gripper_speed").perform(context)),
         }],
         remappings=[
             ("joint_states", "/gen2/joint_states_lowlevel"),
@@ -60,5 +64,12 @@ def generate_launch_description():
             "gripper_port", default_value="/dev/robotiq_2f85",
             description="Serial port of the Robotiq 2F-85's RS-485 adapter "
                         "(udev/11-robotiq-2f85.rules); '' = no gripper."),
+        DeclareLaunchArgument(
+            "gripper_force", default_value="64",
+            description="Robotiq grip force, 0..255. Holding an object hums; lower "
+                        "is quieter but grips less firmly."),
+        DeclareLaunchArgument(
+            "gripper_speed", default_value="128",
+            description="Robotiq open/close speed, 0..255."),
         OpaqueFunction(function=_bridge_node),
     ])
