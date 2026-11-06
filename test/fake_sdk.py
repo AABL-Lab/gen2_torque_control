@@ -1,6 +1,8 @@
 """In-memory stand-in for kinova_sdk.KinovaSdk, recording every call."""
 
-from gen2_torque_control.kinova_sdk import KinovaSdkError, QuickStatus, SPHERICAL_7DOF_SERVICE
+from gen2_torque_control.kinova_sdk import (
+    KinovaSdkError, QuickStatus, SensorsInfo, SPHERICAL_7DOF_SERVICE, SystemError,
+)
 
 
 class FakeDevice:
@@ -22,6 +24,12 @@ class FakeSdk:
         self.refuse_torque_mode = False   # SwitchTrajectoryTorque accepted, mode stays 0
         self.devices = [FakeDevice()]
         self.robot_type = SPHERICAL_7DOF_SERVICE
+        # Firmware diagnostics: the error log as (ErrorType, [data...]) and
+        # QuickStatus fields to report.
+        self.error_log: list[tuple[int, list[int]]] = []
+        self.status_fields: dict[str, int] = {}
+        self.voltage = 24.0
+        self.actuator_temps = [30.0] * 7
 
     def _rec(self, name: str) -> None:
         self.calls.append(name)
@@ -53,7 +61,31 @@ class FakeSdk:
         self._rec("get_quick_status")
         status = QuickStatus()
         status.RobotType = self.robot_type
+        for name, value in self.status_fields.items():
+            setattr(status, name, value)
         return status
+
+    def get_sensors_info(self):
+        self._rec("get_sensors_info")
+        info = SensorsInfo()
+        info.Voltage = self.voltage
+        for i, t in enumerate(self.actuator_temps):
+            setattr(info, f"ActuatorTemp{i + 1}", t)
+        return info
+
+    def get_system_error_count(self):
+        self._rec("get_system_error_count")
+        return len(self.error_log)
+
+    def get_system_error(self, index):
+        self._rec(f"get_system_error({index})")
+        err_type, data = self.error_log[index]
+        err = SystemError()
+        err.ErrorType = err_type
+        err.DataCount = len(data)
+        for i, d in enumerate(data):
+            err.Data[i] = d
+        return err
 
     def start_control_api(self): self._rec("start_control_api")
     def stop_control_api(self): self._rec("stop_control_api")

@@ -151,6 +151,44 @@ class QuickStatus(ctypes.Structure):
     )]
 
 
+class SensorsInfo(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_float) for n in (
+        "Voltage", "Current", "AccelerationX", "AccelerationY", "AccelerationZ",
+        "ActuatorTemp1", "ActuatorTemp2", "ActuatorTemp3", "ActuatorTemp4",
+        "ActuatorTemp5", "ActuatorTemp6", "ActuatorTemp7",
+        "FingerTemp1", "FingerTemp2", "FingerTemp3",
+    )]
+
+
+ERROR_LAYER_COUNT = 7
+ERROR_DATA_COUNT_MAX = 50
+
+
+class SystemError(ctypes.Structure):
+    """One entry of the arm's error log (kept in its flash memory)."""
+    _fields_ = [
+        ("ErrorHeader", ctypes.c_uint),
+        ("ErrorType", ctypes.c_int),               # errorLoggerType
+        ("FirmwareVersion", ctypes.c_int),
+        ("KeosVersion", ctypes.c_int),
+        ("SystemTime", ctypes.c_uint),
+        ("LayerErrorStatus", ctypes.c_bool * ERROR_LAYER_COUNT),
+        ("LifeTime", ctypes.c_int),
+        ("DataCount", ctypes.c_int),
+        ("Data", ctypes.c_uint * ERROR_DATA_COUNT_MAX),
+    ]
+
+
+# errorLoggerType (KinovaTypes.h), in enum order.
+ERROR_LOGGER_TYPE_NAMES = (
+    "ERROR_NOTINITIALIZED", "keos_err1", "keos_err2", "keos_err3", "User_err_start_marker",
+    "Actuator_Temperature", "Actuator_TemperatureOK", "Finger_Temperature",
+    "Finger_TemperatureOK", "voltage", "voltageOK", "current_FingersClosing",
+    "current_FingersOpening", "current_FingersOK", "current_Actuators",
+    "current_ActuatorsOK", "RobotStatus_Build_Incomplete", "errorLogger_END",
+)
+
+
 class PeripheralInfo(ctypes.Structure):
     _fields_ = [(n, ctypes.c_uint) for n in (
         "Handle", "Type", "Port", "Address", "CodeVersion")]
@@ -243,6 +281,9 @@ _SIGNATURES: dict[str, list] = {
     "GetGeneralInformations": [_P(GeneralInformationsBuffer)],
     "GetClientConfigurations": [_P(ClientConfigurationsBuffer)],
     "GetQuickStatus": [_P(QuickStatus)],
+    "GetSensorsInfo": [_P(SensorsInfo)],
+    "GetSystemErrorCount": [_P(ctypes.c_uint)],
+    "GetSystemError": [ctypes.c_uint, _P(SystemError)],
     "SetRobotConfiguration": [_I],
     "SetClientConfigurations": [ClientConfigurationsByValue],
     "GetPeripheralInventory": [PeripheralInventory],
@@ -477,6 +518,23 @@ class KinovaSdk:
         status = QuickStatus()
         self._call("GetQuickStatus", ctypes.byref(status))
         return status
+
+    # ── Diagnostics: sensors and the arm's error log ──────────────────────────
+
+    def get_sensors_info(self) -> SensorsInfo:
+        info = SensorsInfo()
+        self._call("GetSensorsInfo", ctypes.byref(info))
+        return info
+
+    def get_system_error_count(self) -> int:
+        count = ctypes.c_uint(0)
+        self._call("GetSystemErrorCount", ctypes.byref(count))
+        return count.value
+
+    def get_system_error(self, index: int) -> SystemError:
+        err = SystemError()
+        self._call("GetSystemError", ctypes.c_uint(index), ctypes.byref(err))
+        return err
 
     def start_control_api(self) -> None:
         self._call("StartControlAPI")

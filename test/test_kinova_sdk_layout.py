@@ -23,6 +23,17 @@ def test_struct_sizes_match_headers():
     assert ctypes.sizeof(k.PeripheralInfo) == 20
     assert k.QuickStatus.RobotType.offset == 11
     assert k.QuickStatus.TorqueSensorsStatus.offset == 13
+    assert ctypes.sizeof(k.SensorsInfo) == 60
+    assert ctypes.sizeof(k.SystemError) == 236
+    assert k.SystemError.ErrorType.offset == 4
+    assert k.SystemError.SystemTime.offset == 16
+    assert k.SystemError.LayerErrorStatus.offset == 20
+    assert k.SystemError.LifeTime.offset == 28
+    assert k.SystemError.DataCount.offset == 32
+    assert k.SystemError.Data.offset == 36
+    assert len(k.ERROR_LOGGER_TYPE_NAMES) == 18
+    assert k.ERROR_LOGGER_TYPE_NAMES[5] == "Actuator_Temperature"
+    assert k.ERROR_LOGGER_TYPE_NAMES[16] == "RobotStatus_Build_Incomplete"
 
 
 def test_client_configurations_fields():

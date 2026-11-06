@@ -96,6 +96,7 @@ class Gen2TorqueControlNode(Node):
         # Empty int arrays can't be declared from a default; [-1] means none.
         self.declare_parameter("ignore_silent_joints", [-1])
         self.declare_parameter("velocity_scale", _DEFAULTS.velocity_scale)
+        self.declare_parameter("firmware_check_every", _DEFAULTS.firmware_check_every)
         # Robotiq 2F-85 on its own RS-485 link (USB-RS485 adapter), not the
         # Kinova SDK. udev/11-robotiq-2f85.rules makes /dev/robotiq_2f85.
         # "" = no gripper.
@@ -132,6 +133,7 @@ class Gen2TorqueControlNode(Node):
             candle_check_joints=list(p("candle_check_joints")),
             ignore_silent_joints=[j for j in p("ignore_silent_joints") if j >= 0],
             velocity_scale=p("velocity_scale"),
+            firmware_check_every=p("firmware_check_every"),
         )
         if config.ignore_silent_joints:
             self.get_logger().warn(

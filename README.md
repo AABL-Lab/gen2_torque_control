@@ -167,6 +167,28 @@ The bridge needs the controller in its 7-DOF spherical configuration. The connec
 
 Kinova's GUI tool (firmware updates, arm type, factory reset) only supports Ubuntu 14.04/16.04. `tools/devcenter_docker/` runs it in an Ubuntu 16.04 container with the arm's USB and your display passed through; see its README.
 
+## Firmware diagnostics (why did it leave torque mode?)
+
+The node also logs the arm firmware's own view, via `firmware_diag.py`:
+
+- **At connect:** how many entries the arm's error log (kept in its flash)
+  holds, and the newest 3. Those predate this session.
+- **Every second, in any mode** (`firmware_check_every`, in control ticks;
+  0 = off):
+  - each *new* error-log entry, as a warning (`Firmware error log: #N
+    Actuator_Temperature ... data [...]`);
+  - any change in the QuickStatus fault flags (`CurrentLimitationStatus`,
+    `TorqueSensorsStatus`, `CartesianFaultState`, ...).
+- **When the arm leaves torque mode on its own:** a snapshot taken *before*
+  the node switches back to position mode. It contains the status flags,
+  supply voltage and current, the 7 actuator temperatures, and the newest
+  error-log entries (with how many are new).
+
+All of it goes to the normal log, so `/rosout` in the rosbags captures it.
+Error types are Kinova's `errorLoggerType` (actuator/finger temperature,
+voltage, actuator/finger current, ...). The data words are undocumented
+but printed in case they help.
+
 ## If enable fails
 
 `tools/torque_switch_probe.py` runs the position → torque switch four ways and reports which ones the arm accepts:

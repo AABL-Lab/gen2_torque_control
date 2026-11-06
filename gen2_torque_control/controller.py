@@ -41,6 +41,7 @@ from gen2_torque_control.kinova_sdk import (
     ACTUATOR_ADDRESSES, DIRECTTORQUE, ERROR_NO_DEVICE_FOUND, IMPEDANCEANGULAR, IMPEDANCECARTESIAN,
     KinovaSdkError, KinovaSdkLoadError, ROBOT_TYPE_NAMES, SPHERICAL_7DOF_SERVICE,
 )
+from gen2_torque_control.firmware_diag import FirmwareMonitor
 from gen2_torque_control.torque_switch import TorqueSetup, configure, switch_and_confirm
 
 # Bound on waiting for _sdk_lock from anything on the disable/shutdown/
@@ -188,6 +189,9 @@ class ControllerConfig:
     # read the firmware's gravity-torque estimate.
     mode_check_every: int = 10
     gravity_estimate_every: int = 10
+    # Every Nth control tick (100 = 1 s), in any mode: log new entries in
+    # the arm's own error log and changes in its QuickStatus flags. 0: off.
+    firmware_check_every: int = 100
     # See kinova_velocity_to_deg_s. 1.0: on arm -0 the SDK's velocity already
     # matches d(position)/dt (kinova-ros's x2 made it read double, which
     # doubled springcontroller's velocity damping).
@@ -294,6 +298,8 @@ class Gen2Controller:
         self._cmd_stale_warned = False
         self._consecutive_sdk_errors = 0
         self._tick = 0
+        # The firmware's error log and status flags (see firmware_diag.py).
+        self._fw = FirmwareMonitor()
         self._last_position_deg: Optional[list[float]] = None
         # (t, pos_deg, vel_deg_s, effort_nm) for the settle check; a little
         # more than SETTLE_SEC at the control rate.
@@ -556,6 +562,8 @@ class Gen2Controller:
                 sdk.start_control_api()
                 sdk.stop_control_api()
                 sdk.start_control_api()
+                for line in self._fw.baseline(sdk):
+                    self._log.info(line)
                 self._connected = True
                 self._ever_connected = True
                 self._disconnected_since = None
@@ -744,6 +752,14 @@ class Gen2Controller:
                 firmware_mode = None
                 if mode is Mode.TORQUE and self._tick % self._cfg.mode_check_every == 0:
                     firmware_mode = sdk.get_trajectory_torque_mode()
+                fw_errors, fw_changes, fw_snapshot = [], [], []
+                if firmware_mode is not None and firmware_mode != 1:
+                    # Before _force_disable switches to position mode, so the
+                    # status flags still show the state the firmware dropped in.
+                    fw_snapshot = self._fw.snapshot(sdk)
+                elif (self._cfg.firmware_check_every > 0
+                      and self._tick % self._cfg.firmware_check_every == 0):
+                    fw_errors, fw_changes = self._fw.poll(sdk)
         except (KinovaSdkError, OSError) as exc:
             self._consecutive_sdk_errors += 1
             if self._consecutive_sdk_errors >= self._cfg.sdk_error_disconnect_count:
@@ -758,7 +774,14 @@ class Gen2Controller:
             return
         self._consecutive_sdk_errors = 0
 
+        for line in fw_errors:
+            self._log.warn(f"Firmware error log: {line}")
+        if fw_changes:
+            self._log.info("Firmware status changed: " + ", ".join(fw_changes))
+
         if firmware_mode is not None and firmware_mode != 1:
+            self._log.error("Firmware state when it left torque mode:\n  "
+                            + "\n  ".join(fw_snapshot))
             since = (time.perf_counter() - self._enabled_at
                      if self._enabled_at is not None else float("nan"))
             self._force_disable(
