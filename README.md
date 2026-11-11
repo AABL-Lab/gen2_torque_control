@@ -222,6 +222,16 @@ Kinova's GUI tool (firmware updates, arm type, factory reset) only supports Ubun
    - Reports the payload frame's origin and axes in `j2s7s300_link_7` (stock Kinova URDF by default).
    - Checks that the response is linear and which torque sign the firmware uses.
    - Compares the payload-0 estimate against the URDF with and without its 0.99 kg hand.
+   - Checks that a negative z offset (`[1,0,0,-0.1]`) behaves like a positive one. Logs from before that test payload existed skip this check.
+6. Fit the payload for the real gripper, from the same logs:
+   ```
+   python3 ~/sandbox/src/gen2_torque_control/tools/payload_frame_probe.py fit-payload payload_probe.jsonl --validate heldout.jsonl
+   ```
+   - At each pose, measured torque minus the payload-0 estimate is the torque the payload has to supply. The tool fits `[m, 0, 0, cz]` in `j2s7s300_end_effector`, which `analyze` found is the payload frame on arm -0.
+   - It scores the fit against `--compare` payloads (default 0.55 kg, the bridge's current default) and against the best mass with the CoM at the frame origin.
+   - `--validate` scores every candidate on poses the fit never saw. Record those poses into a separate log.
+   - This only works if the torque sensors were zeroed at candle before recording.
+   - On arm -0 (5 poses, 2026-11-11), the fit was `[0.56, 0, 0, -0.16]`, which puts the extra mass at `link_7`. Before making it the default, check it on held-out poses and in a torque-mode drift test.
 
 ## Tests
 

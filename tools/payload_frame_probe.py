@@ -13,6 +13,7 @@ each one acts at:
   [1, 0, 0, 0]  -> the payload frame's origin
   [2, 0, 0, 0]  -> same origin, twice the torque (linearity check)
   [1, d, 0, 0]  -> origin + d * (payload x axis), likewise y and z
+  [1, 0, 0, -d] -> origin - d * (payload z axis): negative offsets work too
 
 Subcommands:
 
@@ -26,9 +27,17 @@ Subcommands:
            compares the payload-0 estimate with pinocchio's gravity torque
            for the URDF with and without its end-effector mass (does the
            firmware's base model include the Kinova hand?).
+  fit-payload
+           Fit the payload that best explains the REAL end effector: per
+           pose, measured torque minus the payload-0 estimate is the torque
+           the payload has to supply. Fits [m, 0, 0, cz] (CoM on the tool
+           axis; --full also fits cx, cy) in --frame, compares it with
+           --compare payloads and with the best mass at the frame origin,
+           and with --validate scores all of them on poses the fit never
+           saw. Needs zero_torque_sensors run at candle before recording.
 
 record needs only the SDK. Stop gen2_torque_node first (one USB session).
-analyze needs pinocchio and never touches the arm.
+analyze and fit-payload need pinocchio and never touch the arm.
 
 Poses: a vertical point mass's position along gravity doesn't change any
 torque, so one pose can't locate the point in 3D. Use poses where the wrist
@@ -41,6 +50,8 @@ Usage:
     python3 payload_frame_probe.py record LOG.jsonl [--offset 0.1] [--settle-sec 1.5]
         [--samples 20] [--restore 0.55 0 0 0] [--lib-dir DIR]
     python3 payload_frame_probe.py analyze LOG.jsonl [--urdf URDF]
+    python3 payload_frame_probe.py fit-payload LOG.jsonl [LOG2 ...] [--validate HELDOUT.jsonl]
+        [--joints 2 3 4 5 6] [--full] [--compare 0.55 0 0 0] [--frame FRAME] [--urdf URDF]
 """
 
 from __future__ import annotations
@@ -79,6 +90,7 @@ def test_payloads(offset: float) -> list[tuple[str, list[float]]]:
         ("x", [1.0, offset, 0.0, 0.0]),
         ("y", [1.0, 0.0, offset, 0.0]),
         ("z", [1.0, 0.0, 0.0, offset]),
+        ("z_neg", [1.0, 0.0, 0.0, -offset]),
         ("zero_again", [0.0, 0.0, 0.0, 0.0]),
     ]
 
@@ -300,10 +312,7 @@ def analyze(args) -> None:
     import numpy as np
     import pinocchio as pin
 
-    with open(args.log) as f:
-        entries = [json.loads(line) for line in f if line.strip()]
-    if not entries:
-        sys.exit(f"No records in {args.log}.")
+    entries = load_entries([args.log])
     offsets = {e["offset_m"] for e in entries}
     if len(offsets) != 1:
         sys.exit(f"Records use different --offset values {sorted(offsets)}; "
@@ -316,7 +325,9 @@ def analyze(args) -> None:
     fits = fit_variants(model, entries)
     print(f"{'payload':8s} {'mass seen':>9s}   {'point (x, y, z) mm':>26s}   "
           f"rms resid per joint (N*m)")
-    for name in ("m1", "m2", "x", "y", "z"):
+    for name in ("m1", "m2", "x", "y", "z", "z_neg"):
+        if name not in fits:     # z_neg: logs recorded before it was added
+            continue
         s, c, rms, _ = fits[name]
         print(f"{name:8s} {s:9.3f}   {_fmt(c, 1000)}   {_fmt(rms, w=6, p=3)}")
 
@@ -340,6 +351,11 @@ def analyze(args) -> None:
         print("   " + _fmt(row, w=7, p=3))
     print(f"   column norms {_fmt(np.linalg.norm(R, axis=0), w=6, p=3)}, "
           f"det {np.linalg.det(R):.3f}")
+    if "z_neg" in fits:
+        expected = origin - offset * R[:, 2] / np.linalg.norm(R[:, 2])
+        miss = np.linalg.norm(fits["z_neg"][1] - expected)
+        print(f"Negative z offset lands {miss * 1000:.1f} mm from origin - d*z "
+              f"({'ok' if miss < 0.005 else 'MISMATCH: negative offsets behave differently'}).")
 
     data = model.createData()
     pin.framesForwardKinematics(model, data, pin.neutral(model))
@@ -371,6 +387,125 @@ def analyze(args) -> None:
         print(f"   pose {k + 1}: {_fmt(row, w=7, p=3)}")
 
 
+# ── fit-payload ───────────────────────────────────────────────────────────────
+
+def load_entries(paths):
+    entries = []
+    for path in paths:
+        with open(path) as f:
+            entries += [json.loads(line) for line in f if line.strip()]
+    if not entries:
+        sys.exit(f"No records in {', '.join(paths)}.")
+    return entries
+
+
+def frame_in_link7(model, frame):
+    """(origin, R) of a URDF frame expressed in link_7."""
+    import pinocchio as pin
+    if not model.existFrame(frame):
+        sys.exit(f"The URDF has no frame {frame!r}.")
+    data = model.createData()
+    pin.framesForwardKinematics(model, data, pin.neutral(model))
+    rel = data.oMf[model.getFrameId(LINK7)].actInv(data.oMf[model.getFrameId(frame)])
+    return rel.translation.copy(), rel.rotation.copy()
+
+
+def payload_problem(model, entries, frame_o, frame_R):
+    """(A, b): A[k] (7x4) maps [m, m*cx, m*cy, m*cz] -- c in the payload
+    frame -- to holding torque at pose k; b[k] is measured minus the
+    payload-0 estimate there. c in link_7 is o + R c, so the link_7 rows
+    [a0, a1] become [a0 + a1 o, a1 R]."""
+    import numpy as np
+    data = model.createData()
+    A, b = [], []
+    for e in entries:
+        zero = {v["name"]: v for v in e["variants"]}["zero"]
+        rows = point_mass_rows(model, data, q_from_deg(model, zero["position_deg"]))
+        A.append(np.column_stack([rows[:, 0] + rows[:, 1:] @ frame_o, rows[:, 1:] @ frame_R]))
+        b.append(np.array(zero["measured"]) - np.array(zero["estimate"]))
+    return np.array(A), np.array(b)
+
+
+def payload_rms(A, b, payload, joints):
+    """rms over poses, per joint in joints, of b - A @ [m, m*c]."""
+    import numpy as np
+    m, c = payload[0], np.asarray(payload[1:])
+    r = b - A @ np.concatenate([[m], m * c])
+    return np.sqrt(np.mean(r[:, joints] ** 2, axis=0))
+
+
+def fit_payload_params(A, b, joints, cols):
+    """Least-squares payload using unknown columns cols of [m, m*cx, m*cy,
+    m*cz] (0 must be among them); the rest held at 0."""
+    import numpy as np
+    Aj = A[:, joints][:, :, cols].reshape(-1, len(cols))
+    x, *_ = np.linalg.lstsq(Aj, b[:, joints].reshape(-1), rcond=None)
+    m = x[0]
+    payload = [m, 0.0, 0.0, 0.0]
+    for col, v in zip(cols[1:], x[1:]):
+        payload[col] = v / m if abs(m) > 1e-6 else float("nan")
+    return payload
+
+
+def fit_payload(args) -> None:
+    import numpy as np
+
+    entries = load_entries(args.logs)
+    model = load_arm_model(args.urdf)
+    o, R = frame_in_link7(model, args.frame)
+    joints = [j - 1 for j in args.joints]
+    if any(not 0 <= j < N_JOINTS for j in joints):
+        sys.exit(f"--joints are 1..{N_JOINTS}.")
+    A, b = payload_problem(model, entries, o, R)
+    print(f"{len(entries)} fit pose(s); payload frame {args.frame} "
+          f"(origin {_fmt(o, 1000, p=1)} mm in link_7); joints {args.joints}; "
+          f"URDF {os.path.basename(args.urdf)}")
+    if len(entries) < 3:
+        print("WARNING: fewer than 3 poses -- the fit is barely constrained.")
+
+    # Cross-check --frame against this log's own probe data, if it has it.
+    if all({"m1", "z", "zero_again"} <= {v["name"] for v in e["variants"]} for e in entries):
+        fits = fit_variants(model, entries)
+        po = fits["m1"][1]
+        pz = fits["z"][1] - po
+        miss = np.linalg.norm(po - o)
+        ang = math.degrees(math.acos(np.clip(pz @ R[:, 2] / np.linalg.norm(pz), -1, 1)))
+        flag = "" if miss < 0.005 and ang < 3 else "   <-- doesn't match the probed frame"
+        print(f"Probed payload frame vs {args.frame}: origin {miss * 1000:.1f} mm apart, "
+              f"z axes {ang:.1f} deg apart{flag}")
+
+    floor = np.sqrt(np.mean(b[:, 0] ** 2))
+    print(f"Joint 1 (no gravity torque on a level base) measured-minus-estimate rms: "
+          f"{floor:.3f} N*m -- roughly the sensor-offset floor.\n")
+
+    candidates = [("no payload", [0.0, 0.0, 0.0, 0.0])]
+    candidates += [(f"compare {i + 1}", list(p)) for i, p in enumerate(args.compare or [])]
+    candidates.append(("best mass at origin", fit_payload_params(A, b, joints, [0])))
+    candidates.append(("FIT, CoM on z axis", fit_payload_params(A, b, joints, [0, 3])))
+    if args.full:
+        candidates.append(("FIT, full CoM", fit_payload_params(A, b, joints, [0, 1, 2, 3])))
+
+    held = None
+    if args.validate:
+        held = payload_problem(model, load_entries(args.validate), o, R)
+        print(f"Held-out: {held[0].shape[0]} pose(s) from {', '.join(args.validate)}, "
+              "never used in the fits.\n")
+
+    jhdr = " ".join(f"{'j' + str(j + 1):>6s}" for j in joints)
+    print(f"{'':20s} {'payload [kg, cx, cy, cz (m)]':>34s}   fit-pose rms {jhdr}"
+          + (f"   held-out rms {jhdr}" if held else ""))
+    for label, p in candidates:
+        line = (f"{label:20s} [{p[0]:6.3f}, {p[1]:7.3f}, {p[2]:7.3f}, {p[3]:7.3f}]"
+                f"   {'':12s} {_fmt(payload_rms(A, b, p, joints), w=6, p=3)}")
+        if held:
+            line += f"   {'':13s} {_fmt(payload_rms(*held, p, joints), w=6, p=3)}"
+        print(line)
+    if args.full:
+        print("\nNote: analyze found the firmware's x/y offsets act at only ~80-87% of "
+              "their size on arm -0, so a fitted cx/cy is approximate.")
+    print("\nAll of this assumes zero_torque_sensors was run at candle before recording.")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -389,8 +524,28 @@ def main() -> None:
     a = sub.add_parser("analyze", help="fit the payload frame from LOG (no arm needed)")
     a.add_argument("log")
     a.add_argument("--urdf", default=DEFAULT_URDF)
+    fp = sub.add_parser("fit-payload",
+                        help="fit the real end effector's payload from LOGs (no arm needed)")
+    fp.add_argument("logs", nargs="+", metavar="LOG")
+    fp.add_argument("--validate", nargs="+", default=[], metavar="LOG",
+                    help="held-out logs: scored, never fitted")
+    fp.add_argument("--joints", type=int, nargs="+", default=[2, 3, 4, 5, 6],
+                    help="1-based joints to fit (default 2-6: joint 1 carries no "
+                         "gravity torque, and joint 7 hardly any)")
+    fp.add_argument("--full", action="store_true",
+                    help="also fit cx, cy (the 2F-85's CoM should be on the tool axis)")
+    fp.add_argument("--compare", type=float, nargs=4, action="append",
+                    metavar=("KG", "X", "Y", "Z"),
+                    help="payload to score alongside the fit; repeatable "
+                         "(default: the bridge's 0.55 0 0 0)")
+    fp.add_argument("--frame", default=EE_FRAMES[0],
+                    help="URDF frame the payload CoM is in (analyze found "
+                         "j2s7s300_end_effector on arm -0)")
+    fp.add_argument("--urdf", default=DEFAULT_URDF)
     args = ap.parse_args()
-    (record if args.cmd == "record" else analyze)(args)
+    if args.cmd == "fit-payload" and args.compare is None:
+        args.compare = [[0.55, 0.0, 0.0, 0.0]]
+    {"record": record, "analyze": analyze, "fit-payload": fit_payload}[args.cmd](args)
 
 
 if __name__ == "__main__":

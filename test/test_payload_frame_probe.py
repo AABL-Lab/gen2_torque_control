@@ -107,3 +107,62 @@ def test_analyze_end_to_end(model, tmp_path, capsys):
     out = capsys.readouterr().out
     assert "Payload frame origin in link_7:" in out
     assert "WARNING" not in out
+
+
+# fit-payload: the real end effector, as extra mass in the payload frame
+# (which TRUE_ORIGIN/TRUE_R put at j2s7s300_end_effector, as on arm -0).
+TRUE_PAYLOAD = [0.56, 0.0, 0.0, -0.16]
+
+
+def _real_entries(model, poses=POSES_DEG):
+    out = []
+    for pos in poses:
+        measured = list(_fw_estimate(model, pos, TRUE_PAYLOAD, 1.0))
+        out.append({"offset_m": 0.1, "variants": [
+            {"name": "zero", "payload": [0.0] * 4, "position_deg": pos,
+             "measured": measured, "estimate": list(_fw_estimate(model, pos, [0.0] * 4, 1.0)),
+             "estimate_std": [0.0] * 7}]})
+    return out
+
+
+def test_frame_in_link7_matches_probe_truth(model):
+    o, R = probe.frame_in_link7(model, "j2s7s300_end_effector")
+    np.testing.assert_allclose(o, TRUE_ORIGIN, atol=1e-9)
+    np.testing.assert_allclose(R, TRUE_R, atol=1e-9)
+
+
+def test_fit_payload_recovers_real_payload(model):
+    o, R = probe.frame_in_link7(model, "j2s7s300_end_effector")
+    A, b = probe.payload_problem(model, _real_entries(model), o, R)
+    joints = [1, 2, 3, 4, 5]
+    fit = probe.fit_payload_params(A, b, joints, [0, 3])
+    np.testing.assert_allclose(fit, TRUE_PAYLOAD, atol=1e-6)
+    assert np.max(probe.payload_rms(A, b, fit, joints)) < 1e-6
+    full = probe.fit_payload_params(A, b, joints, [0, 1, 2, 3])
+    np.testing.assert_allclose(full, TRUE_PAYLOAD, atol=1e-6)
+    # Mass-only can't reproduce a CoM off the frame origin.
+    mass_only = probe.fit_payload_params(A, b, joints, [0])
+    assert np.max(probe.payload_rms(A, b, mass_only, joints)) > 0.05
+
+
+def test_fit_payload_cli_with_heldout(model, tmp_path, capsys):
+    import json
+    import types
+    fit_log, held_log = tmp_path / "fit.jsonl", tmp_path / "held.jsonl"
+    fit_log.write_text("".join(json.dumps(e) + "\n" for e in _real_entries(model, POSES_DEG[:4])))
+    held_log.write_text("".join(json.dumps(e) + "\n" for e in _real_entries(model, POSES_DEG[4:])))
+    probe.fit_payload(types.SimpleNamespace(
+        logs=[str(fit_log)], validate=[str(held_log)], urdf=URDF, frame="j2s7s300_end_effector",
+        joints=[2, 3, 4, 5, 6], full=False, compare=[[0.55, 0.0, 0.0, 0.0]]))
+    out = capsys.readouterr().out
+    assert "[ 0.560,   0.000,   0.000,  -0.160]" in out
+    assert "held-out rms" in out
+
+
+def test_analyze_checks_negative_offset(model, tmp_path, capsys):
+    import json
+    import types
+    log = tmp_path / "log.jsonl"
+    log.write_text("".join(json.dumps(e) + "\n" for e in _entries(model)))
+    probe.analyze(types.SimpleNamespace(log=str(log), urdf=URDF))
+    assert "Negative z offset lands 0.0 mm from origin - d*z (ok)" in capsys.readouterr().out
