@@ -1,0 +1,6 @@
+# Robotiq 2F-85 on the Gen2: FTDI USB-RS485 cable -> /dev/robotiq_2f85,
+# readable by the plugdev group (no dialout membership needed).
+# Keyed to this cable's serial number so other FTDI adapters are left alone;
+# for a different cable, read its serial with
+#   udevadm info -a -n /dev/ttyUSB0 | grep 'ATTRS{serial}'
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0403", ATTRS{idProduct}=="6001", ATTRS{serial}=="FT3N9L3L", GROUP="plugdev", MODE="0660", SYMLINK+="robotiq_2f85"
