@@ -19,8 +19,10 @@ def test_crc_matches_published_example():
 class FakeGripper:
     """Serial-port stand-in that behaves like a 2F-85 at slave id 9."""
 
-    def __init__(self, activation_polls=2, slave_id=9):
+    def __init__(self, activation_polls=2, slave_id=9, object_at=None):
         self.slave_id = slave_id
+        # Closing past this position stops on an "object" (gOBJ 2).
+        self.object_at = object_at
         self.request = bytes(6)
         self.activation_polls = activation_polls
         self._polls_since_act = None
@@ -72,10 +74,13 @@ class FakeGripper:
             sta = 3 if self._polls_since_act > self.activation_polls else 1
         gto = self.request[0] & 0x08
         obj = 3 if gto else 0
+        current = 0
         if gto:
             self.position = self.request[3]
+            if self.object_at is not None and self.position > self.object_at:
+                self.position, obj, current = self.object_at, 2, 5
         b0 = act | gto | (sta << 4) | (obj << 6)
-        return bytes((b0, 0, self.fault, self.request[3], self.position, 0))
+        return bytes((b0, 0, self.fault, self.request[3], self.position, current))
 
 
 def make(fake=None):
@@ -231,3 +236,52 @@ def test_thread_starts_and_stops():
     m.stop()
     assert published[-1]["activated"]
     assert fake.closed
+
+
+# ── Logging: every Modbus write, and each change of gOBJ ────────────────────
+
+def _infos(m, needle):
+    return [line for kind, line in m._log.lines if kind == "info" and needle in line]
+
+
+def test_every_write_is_logged_and_polls_write_nothing():
+    m, fake, _ = manager(FakeGripper(object_at=106))
+    m._activate()
+    m.command(close=True)
+    writes = _infos(m, "Modbus write")
+    assert len(writes) == 3  # activation reset, activation, close
+    assert writes[-1] == ("Gripper Modbus write #3: rACT=1 rGTO=1 "
+                          "position=255 speed=100 force=50")
+    for _ in range(20):  # holding: ten seconds of 0.5 s polls
+        m._poll()
+    assert len(_infos(m, "Modbus write")) == 3
+    assert not any(w[1] == 0x10 for w in fake.writes[-20:]), "polls must only read"
+
+
+def test_object_state_logged_once_per_change():
+    m, fake, published = manager(FakeGripper(object_at=106))
+    m._activate()
+    m.command(close=True)
+    for _ in range(5):
+        m._poll()
+    held = _infos(m, "gOBJ 2")
+    assert held == ["Gripper object state: detected while closing (gOBJ 2) "
+                    "at position 106/255, current 5."]
+    assert published[-1]["object_code"] == 2
+    m.command(close=False)
+    for _ in range(5):
+        m._poll()
+    assert len(_infos(m, "gOBJ 3")) == 1
+    assert len(_infos(m, "gOBJ 2")) == 1
+
+
+def test_object_state_logged_again_after_reconnect():
+    m, fake, _ = manager(FakeGripper(object_at=106))
+    m._activate()
+    m.command(close=True)
+    m._poll()
+    fake.mute = True
+    m._poll()
+    fake.mute = False
+    m._poll()
+    assert len(_infos(m, "gOBJ 2")) == 2

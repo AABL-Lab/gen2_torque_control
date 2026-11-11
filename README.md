@@ -144,6 +144,13 @@ RS-485 cable, so it works whether or not torque control is on.
   ros2 topic echo --once /gen2_torque_control/gripper_status
   ros2 service call /gen2_torque_control/gripper_command std_srvs/srv/SetBool "{data: true}"   # close
   ```
+- The log shows every command actually sent (`Gripper Modbus write #N: ...`;
+  status polls only read) and each change of the object state
+  (`Gripper object state: detected while closing (gOBJ 2) at position 106/255, ...`).
+  gOBJ, per Robotiq's manual: 0 moving, 1 stopped on contact while opening,
+  2 stopped on contact while closing, 3 at the requested position, no object.
+  `gripper_status` carries it as `object_code`. If the topic doesn't show up in
+  `ros2 topic list`, try `ros2 daemon stop` and list again.
 - A hum while holding an object is normal: the gripper keeps regulating
   grip force (`gripper_status` shows `object (closing)` and a small
   `current`). A lower `gripper_force` is quieter but grips less firmly.
