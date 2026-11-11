@@ -233,6 +233,20 @@ Kinova's GUI tool (firmware updates, arm type, factory reset) only supports Ubun
    - This only works if the torque sensors were zeroed at candle before recording.
    - On arm -0 (5 poses, 2026-11-11), the fit was `[0.56, 0, 0, -0.16]`, which puts the extra mass at `link_7`. Before making it the default, check it on held-out poses and in a torque-mode drift test.
 
+## Joint sweep (position mode)
+
+`tools/joint_sweep.py` steps one joint through a range of angles while the bridge runs. At each stop it averages measured torque (`joint_states_lowlevel` effort) and the firmware's estimate (`firmware_gravity_torque`). It writes a CSV and prints measured minus estimate.
+
+- It refuses to start, and stops, if the bridge reports `ENABLED`. It never uses torque mode.
+- Before moving, it checks the whole planned motion against the joint limits, against a minimum height above the base mount (`--min-height`, 0.10 m), and against clearance from the base column (`--min-base-radius`, 0.15 m). It doesn't check anything else around the arm.
+- Ctrl-C aborts the current move.
+- By default it sweeps joint 4 from 60° to 300° and back, in 10° steps, with joint 4's axis vertical. Use `--dry-run` to check the plan against the arm's current pose without moving.
+
+```
+python3 ~/sandbox/src/gen2_torque_control/tools/joint_sweep.py j4_sweep_flat.csv --dry-run
+python3 ~/sandbox/src/gen2_torque_control/tools/joint_sweep.py j4_sweep_flat.csv
+```
+
 ## Tests
 
 ```

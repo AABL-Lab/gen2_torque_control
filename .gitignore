@@ -2,5 +2,6 @@ __pycache__/
 *.pyc
 *~
 .pytest_cache/
-# Recorded probe data (tools/payload_frame_probe.py logs)
+# Recorded probe/sweep data (payload_frame_probe.py logs, joint_sweep.py CSVs)
 *.jsonl
+*.csv
