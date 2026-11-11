@@ -204,6 +204,25 @@ Kinova's GUI tool (firmware updates, arm type, factory reset) only supports Ubun
    - `--variants A,C` runs a subset.
 4. The summary table shows which variants reached torque mode and how fast.
 
+## Payload frame probe
+
+`tools/payload_frame_probe.py` finds which frame `SetGravityPayload`'s centre of mass is measured in. It sets test payloads (`[1,0,0,0]`, `[2,0,0,0]`, and 1 kg offset 0.1 m along x, y and z) and reads how the firmware's gravity estimate changes.
+
+1. With the bridge running: zero the torque sensors at candle, then move to a bent pose with the wrist out to the side.
+2. Stop the bridge (one USB session at a time). The arm stays in position mode throughout.
+3. Record at that pose. This appends one line per pose and restores the payload to 0.55 kg afterwards:
+   ```
+   python3 ~/sandbox/src/gen2_torque_control/tools/payload_frame_probe.py record payload_probe.jsonl
+   ```
+4. Repeat at 4 or more poses where the tool axis points different ways. One bent pose at three joint-7 angles 90° apart, plus one with the tool tilted, works.
+5. Fit (offline, needs pinocchio):
+   ```
+   python3 ~/sandbox/src/gen2_torque_control/tools/payload_frame_probe.py analyze payload_probe.jsonl
+   ```
+   - Reports the payload frame's origin and axes in `j2s7s300_link_7` (stock Kinova URDF by default).
+   - Checks that the response is linear and which torque sign the firmware uses.
+   - Compares the payload-0 estimate against the URDF with and without its 0.99 kg hand.
+
 ## Tests
 
 ```
