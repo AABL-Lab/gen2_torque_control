@@ -15,7 +15,8 @@ offset is mostly the angle-dependent sensor error, not a gravity-model
 error that would change with pose.
 
 Usage:
-    python3 make_correction_table.py SWEEP.csv OUT.csv [--joint 4] [--note TEXT]
+    python3 make_correction_table.py SWEEP.csv OUT.csv [--also SWEEP2.csv ...]
+        [--joint 4] [--note TEXT]
 """
 
 import argparse
@@ -68,31 +69,47 @@ def main():
     ap.add_argument("--joint", type=int, default=0,
                     help="1-based joint (default: the one the sweep moved)")
     ap.add_argument("--note", default="", help="extra comment line for the file header")
+    ap.add_argument("--also", action="append", default=[], metavar="SWEEP",
+                    help="another sweep (a different joint) to include; repeatable")
     args = ap.parse_args()
 
-    meta, rows = read_sweep(args.sweep)
-    joint = args.joint or swept_joint(rows)
-    bad = [r for r in rows if r.get("move_status") != "SUCCEEDED" or r.get("still") != "1"]
-    if bad:
-        print(f"Note: {len(bad)} stop(s) weren't a clean SUCCEEDED/still -- included anyway.")
-    table = build(rows, joint)
-    worst = max(s for *_, s in table)
+    if args.joint and args.also:
+        sys.exit("--joint applies to a single sweep; drop it with --also.")
+    tables = []
+    for path in [args.sweep] + args.also:
+        meta, rows = read_sweep(path)
+        joint = args.joint or swept_joint(rows)
+        if joint in [j for j, *_ in tables]:
+            sys.exit(f"Two sweeps of joint {joint}.")
+        bad = [r for r in rows if r.get("move_status") != "SUCCEEDED" or r.get("still") != "1"]
+        if bad:
+            print(f"Note: {path}: {len(bad)} stop(s) weren't a clean SUCCEEDED/still -- "
+                  "included anyway.")
+        table = build(rows, joint)
+        tables.append((joint, path, meta, table))
     with open(args.out, "w", newline="") as f:
         f.write("# Torque correction table for gen2_torque_control (torque_correction.py).\n")
         f.write("# Added to the joint's torque command in torque mode.\n")
-        f.write(f"# Source: {os.path.basename(args.sweep)} ({' '.join(meta)}), "
-                f"built {datetime.date.today().isoformat()}.\n")
-        f.write("# offset = mean(measured - firmware gravity estimate) per sweep stop; "
-                f"largest up/down spread {worst:.3f} N*m.\n")
+        f.write("# offset = mean(measured - firmware gravity estimate) per sweep stop.\n")
+        for joint, path, meta, table in tables:
+            worst = max(s for *_, s in table)
+            f.write(f"# Joint {joint}: {os.path.basename(path)} ({' '.join(meta)}); largest "
+                    f"up/down spread {worst:.3f} N*m.\n")
+        f.write(f"# Built {datetime.date.today().isoformat()}.\n")
         if args.note:
             f.write(f"# {args.note}\n")
         w = csv.writer(f)
         w.writerow(["joint", "angle_deg", "offset_nm"])
-        for angle, off, _, _ in table:
-            w.writerow([joint, f"{angle:.2f}", f"{off:.3f}"])
-    print(f"Joint {joint}: {len(table)} points, {table[0][0]:.1f}..{table[-1][0]:.1f} deg, "
-          f"offsets {min(o for _, o, _, _ in table):+.2f}..{max(o for _, o, _, _ in table):+.2f} "
-          f"N*m; largest up/down spread {worst:.3f} N*m. Wrote {args.out}.")
+        for joint, _, _, table in sorted(tables):
+            for angle, off, _, _ in table:
+                w.writerow([joint, f"{angle:.2f}", f"{off:.3f}"])
+    for joint, _, _, table in sorted(tables):
+        worst = max(s for *_, s in table)
+        offs = [o for _, o, _, _ in table]
+        print(f"Joint {joint}: {len(table)} points, {table[0][0]:.1f}..{table[-1][0]:.1f} deg, "
+              f"offsets {min(offs):+.2f}..{max(offs):+.2f} N*m; largest up/down spread "
+              f"{worst:.3f} N*m.")
+    print(f"Wrote {args.out}.")
 
 
 if __name__ == "__main__":

@@ -267,26 +267,29 @@ Zero the torque sensors at candle first: their zero shifts between days.
 
 ## Torque correction tables
 
-Joint 4 on arm -0 has a torque-sensor error that depends on its angle: a ripple of about ±1.2 N·m that repeats every 90° and doesn't change with load (found with `joint_sweep.py`, 2026-11-11/12). In torque mode the firmware drives the *sensor reading* to the gravity estimate plus the command. The joint therefore receives the opposite of that error as real torque. At joint 4 that's enough to swing the forearm by itself.
+Joints 3 and 4 on arm -0 have a torque-sensor error that depends on the joint's own angle: a ripple that repeats every 90° and doesn't change with load (found with `joint_sweep.py`, 2026-11-11/12). It's about ±1.2 N·m on joint 4 and −0.9..+0.65 N·m on joint 3. In torque mode the firmware drives the *sensor reading* to the gravity estimate plus the command. The joint therefore receives the opposite of that error as real torque. At joint 4 that's enough to swing the forearm by itself.
 
 The bridge can add a per-joint, angle-indexed offset to the command in torque mode to cancel it:
 
 - `torque_correction_file`: a path, or a file name in this package's `config/`. `''` (the default) means no correction.
-  - `config/j4_ripple_arm0.csv` is joint 4's table for arm -0. It covers 60–300°, and the correction fades to zero within 10° outside that range.
+  - `config/ripple_arm0.csv` holds arm -0's tables:
+    - joint 4 covers 60–300° (swept with its axis vertical) and fades to zero within 10° outside that range;
+    - joint 3 covers the full turn (swept at candle, where its axis is vertical) and wraps from 350° back to 0°.
+  - On the `gravity_s1` pose list's held-out poses, the tables bring the error on joints 3 and 4 down to about 0.2 N·m.
 - `torque_correction_scale` (0..1.5, default 1.0): multiplies every offset. Use 0.5 for a cautious first test; 0 turns it off.
 - `gen2_torque_control/torque_correction` (`JointState` effort) publishes the correction for the current pose at the feedback rate, whether or not torque mode is on. The bridge adds it to the command only while enabled, before the torque limits are applied.
 
 ```
 ros2 launch gen2_torque_control gen2_torque_control.launch.py \
     gravity_payload:="[0.56, 0.0, 0.0, -0.159]" \
-    torque_correction_file:=j4_ripple_arm0.csv torque_correction_scale:=0.5
+    torque_correction_file:=ripple_arm0.csv torque_correction_scale:=0.5
 ```
 
 To build a table from a sweep:
 ```
-python3 tools/make_correction_table.py j4_sweep_flat.csv config/j4_ripple_arm0.csv --note "..."
+python3 tools/make_correction_table.py j4_sweep_flat.csv config/ripple_arm0.csv --also j3_sweep_candle.csv --note "..."
 ```
-Sweep where the joint carries little gravity load (for joint 4, `joint_sweep.py`'s default pose), so the table holds the sensor error rather than a gravity-model error. Rebuild the package after changing `config/`, since tables are installed into the package's share directory.
+Sweep where the joint carries little gravity load, so the table holds the sensor error rather than a gravity-model error. For joint 4 that's `joint_sweep.py`'s default pose. For the continuous joints (1, 3, 5, 7) it's candle, where their axes are vertical. Rebuild the package after changing `config/`, since tables are installed into the package's share directory.
 
 ## Tests
 

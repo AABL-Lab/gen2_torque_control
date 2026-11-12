@@ -13,7 +13,7 @@ from gen2_torque_control.torque_correction import (
 )
 
 HERE = os.path.dirname(__file__)
-ARM0_TABLE = os.path.join(HERE, "..", "config", "j4_ripple_arm0.csv")
+ARM0_TABLE = os.path.join(HERE, "..", "config", "ripple_arm0.csv")
 
 
 # ── AngleTable ────────────────────────────────────────────────────────────────
@@ -86,7 +86,7 @@ def test_rejects_bad_files(tmp_path, text, match):
 
 def test_resolves_bare_name_from_config_dir():
     # The installed share/ copy wins when the package is built; otherwise the source tree's.
-    found = resolve_table_path("j4_ripple_arm0.csv")
+    found = resolve_table_path("ripple_arm0.csv")
     assert os.path.basename(os.path.dirname(found)) == "config"
     assert open(found).read() == open(ARM0_TABLE).read() or "install" in found
     with pytest.raises(FileNotFoundError, match="tried"):
@@ -95,8 +95,28 @@ def test_resolves_bare_name_from_config_dir():
 
 def test_arm0_table_loads():
     tables = load_table_file(ARM0_TABLE, 7)
-    assert list(tables) == [3]
+    assert sorted(tables) == [2, 3]                  # joints 3 and 4
     assert tables[3].offset(150.0) == pytest.approx(-2.239, abs=0.01)
+    c = TorqueCorrection(tables, continuous_joints=[0, 2, 4, 6])
+    assert c.tables[2].periodic and not c.tables[3].periodic
+
+
+def test_periodic_table_wraps():
+    t = AngleTable((0.0, 100.0, 350.0), (1.0, 5.0, 3.0), periodic=True)
+    assert t.offset(355.0) == pytest.approx(2.0)        # halfway from 350 (3.0) to 360 (1.0)
+    assert t.offset(-5.0) == pytest.approx(2.0)
+    assert t.offset(720.0 + 50.0) == pytest.approx(3.0)
+    with pytest.raises(ValueError):
+        AngleTable((0.0, 360.0), (1.0, 1.0), periodic=True)
+
+
+def test_continuous_full_turn_table_becomes_periodic():
+    full = AngleTable((0.0, 340.0), (1.0, 3.0))
+    part = AngleTable((60.0, 300.0), (1.0, 3.0))
+    c = TorqueCorrection({2: full, 3: part, 4: full}, continuous_joints=[2])
+    assert c.tables[2].periodic                         # continuous + full turn
+    assert not c.tables[3].periodic                     # partial range
+    assert not c.tables[4].periodic                     # not a continuous joint
 
 
 # ── Controller ────────────────────────────────────────────────────────────────

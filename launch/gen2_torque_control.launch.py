@@ -57,7 +57,7 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "torque_correction_file", default_value="",
             description="Angle-indexed torque correction table: a path, or a file name in "
-                        "this package's config/ (e.g. j4_ripple_arm0.csv). '' = none."),
+                        "this package's config/ (e.g. ripple_arm0.csv). '' = none."),
         DeclareLaunchArgument(
             "torque_correction_scale", default_value="1.0",
             description="Multiplies the correction table's offsets, 0..1.5 "

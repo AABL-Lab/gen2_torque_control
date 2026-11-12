@@ -21,7 +21,9 @@ Table file (CSV, '#' comments allowed):
 joint is 1-based; angle_deg is the SDK's angle (0..360 for the j2s7s300's
 joints; continuous joints are wrapped into 0..360 before lookup). Between
 table points the offset is interpolated linearly. Outside the table's range
-it fades linearly to zero over fade_deg rather than extrapolating.
+it fades linearly to zero over fade_deg rather than extrapolating -- except
+for a continuous joint whose table spans >= 330 deg, which wraps from its
+last point to its first.
 tools/make_correction_table.py builds a file from joint_sweep.py output.
 """
 
@@ -35,6 +37,8 @@ from dataclasses import dataclass
 from typing import Optional, Sequence
 
 DEFAULT_FADE_DEG = 10.0
+# A continuous joint's table spanning at least this much is treated as periodic.
+FULL_TURN_SPAN_DEG = 330.0
 
 
 @dataclass(frozen=True)
@@ -42,6 +46,10 @@ class AngleTable:
     angles_deg: tuple[float, ...]
     offsets_nm: tuple[float, ...]
     fade_deg: float = DEFAULT_FADE_DEG
+    # Interpolate across the 360 deg wrap (last point -> first point + 360)
+    # instead of fading out. TorqueCorrection turns this on for a continuous
+    # joint whose table spans the full turn.
+    periodic: bool = False
 
     def __post_init__(self) -> None:
         if len(self.angles_deg) != len(self.offsets_nm) or len(self.angles_deg) < 2:
@@ -52,10 +60,17 @@ class AngleTable:
             raise ValueError("Correction table has a non-finite value.")
         if self.fade_deg < 0:
             raise ValueError("fade_deg must be >= 0.")
+        if self.periodic and self.angles_deg[-1] - self.angles_deg[0] >= 360.0:
+            raise ValueError("A periodic table's angles must span less than 360 deg.")
 
     def offset(self, angle_deg: float) -> float:
         a = self.angles_deg
         o = self.offsets_nm
+        if self.periodic:
+            angle_deg = a[0] + (angle_deg - a[0]) % 360.0
+            if angle_deg > a[-1]:      # across the wrap: last point -> first point + 360
+                f = (angle_deg - a[-1]) / (a[0] + 360.0 - a[-1])
+                return o[-1] + f * (o[0] - o[-1])
         if angle_deg < a[0]:
             return self._fade(o[0], a[0] - angle_deg)
         if angle_deg > a[-1]:
@@ -79,9 +94,15 @@ class TorqueCorrection:
                  continuous_joints: Sequence[int] = ()) -> None:
         if not math.isfinite(scale):
             raise ValueError("torque_correction_scale must be finite.")
-        self.tables = dict(tables)
-        self.scale = float(scale)
         self.continuous = set(continuous_joints)
+        self.tables = {}
+        for j, t in tables.items():
+            # A continuous joint's table that covers (nearly) a full turn wraps.
+            span = t.angles_deg[-1] - t.angles_deg[0]
+            if j in self.continuous and span >= FULL_TURN_SPAN_DEG and not t.periodic:
+                t = AngleTable(t.angles_deg, t.offsets_nm, t.fade_deg, periodic=True)
+            self.tables[j] = t
+        self.scale = float(scale)
 
     def offsets(self, pos_deg: Optional[Sequence[float]], n_joints: int) -> list[float]:
         out = [0.0] * n_joints
@@ -95,7 +116,8 @@ class TorqueCorrection:
 
     def describe(self) -> str:
         parts = [f"joint {j + 1}: {len(t.angles_deg)} points over "
-                 f"{t.angles_deg[0]:.0f}..{t.angles_deg[-1]:.0f} deg, offsets "
+                 f"{t.angles_deg[0]:.0f}..{t.angles_deg[-1]:.0f} deg"
+                 f"{' (wraps)' if t.periodic else ''}, offsets "
                  f"{min(t.offsets_nm):+.2f}..{max(t.offsets_nm):+.2f} N*m"
                  for j, t in sorted(self.tables.items())]
         return f"scale {self.scale:g}; " + "; ".join(parts)
