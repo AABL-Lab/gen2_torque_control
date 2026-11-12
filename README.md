@@ -247,6 +247,24 @@ python3 ~/sandbox/src/gen2_torque_control/tools/joint_sweep.py j4_sweep_flat.csv
 python3 ~/sandbox/src/gen2_torque_control/tools/joint_sweep.py j4_sweep_flat.csv
 ```
 
+### Pose-list sweeps (gravity-model data)
+
+`tools/make_pose_list.py` generates a CSV of varied random poses, with joint 1 fixed. Every pose, and the path to it, passes the same pre-flight as the sweep: height, base-column clearance, upper-arm clearance (`--min-self-clearance`, 0.15 m) and joint limits. The list:
+- starts and ends at candle, to catch sensor drift
+- marks every 4th pose `holdout`
+- revisits two poses at the end, to check repeatability
+- reports how well the poses excite the gravity model: rank and condition number of pinocchio's gravity regressor. 12 is the most gravity can show on this arm with joint 1 fixed.
+
+`joint_sweep.py --poses FILE` then visits the poses in order:
+
+```
+python3 ~/sandbox/src/gen2_torque_control/tools/make_pose_list.py gravity_poses_s1.csv --seed 1
+python3 ~/sandbox/src/gen2_torque_control/tools/joint_sweep.py gravity_s1.csv --poses gravity_poses_s1.csv --settle-sec 3 --dry-run
+python3 ~/sandbox/src/gen2_torque_control/tools/joint_sweep.py gravity_s1.csv --poses gravity_poses_s1.csv --settle-sec 3
+```
+
+Zero the torque sensors at candle first: their zero shifts between days.
+
 ## Torque correction tables
 
 Joint 4 on arm -0 has a torque-sensor error that depends on its angle: a ripple of about ±1.2 N·m that repeats every 90° and doesn't change with load (found with `joint_sweep.py`, 2026-11-11/12). In torque mode the firmware drives the *sensor reading* to the gravity estimate plus the command. The joint therefore receives the opposite of that error as real torque. At joint 4 that's enough to swing the forearm by itself.
