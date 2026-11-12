@@ -166,3 +166,61 @@ def test_analyze_checks_negative_offset(model, tmp_path, capsys):
     log.write_text("".join(json.dumps(e) + "\n" for e in _entries(model)))
     probe.analyze(types.SimpleNamespace(log=str(log), urdf=URDF))
     assert "Negative z offset lands 0.0 mm from origin - d*z (ok)" in capsys.readouterr().out
+
+
+# gravity-type: which model the firmware uses, switching back afterwards.
+M_EST = [0.2, 10.0, -3.0, 5.0, 0.5, 1.0, 0.0]
+O_EST = [0.2, 11.0, -2.5, 6.0, 0.4, 1.3, 0.0]
+
+
+@pytest.mark.parametrize("start,expect", [
+    (M_EST, "MANUAL_INPUT"),
+    (O_EST, "OPTIMAL"),
+    ([0.2, 10.3, -2.8, 5.3, 0.47, 1.1, 0.0], "MANUAL_INPUT"),   # neither: closer one
+])
+def test_classify_gravity_type(start, expect):
+    restore, why = probe.classify_gravity_type(start, M_EST, O_EST)
+    assert restore == expect
+    if start not in (M_EST, O_EST):
+        assert "uncertain" in why
+
+
+def test_classify_identical_models():
+    restore, why = probe.classify_gravity_type(M_EST, M_EST, list(M_EST))
+    assert restore == "" and "same estimate" in why
+
+
+class _TypeArm:
+    """Just enough SDK for gravity_type(): the estimate follows the selected type."""
+    def __init__(self, current):
+        self.type = current
+        self.types_set = []
+        self.closed = False
+
+    def get_angular_position(self):
+        return [180.0, 230, 180, 120, 180, 230, 0]
+
+    def get_angular_force(self):
+        return [0.0] * 7
+
+    def get_angular_torque_gravity_estimation(self):
+        return list(M_EST if self.type == 0 else O_EST)
+
+    def set_gravity_type(self, t):
+        self.type = t
+        self.types_set.append(t)
+
+    def close_api(self):
+        self.closed = True
+
+
+@pytest.mark.parametrize("current", [0, 1])
+def test_gravity_type_switches_back(monkeypatch, capsys, current):
+    import types
+    arm = _TypeArm(current)
+    monkeypatch.setattr(probe, "_open_arm", lambda lib: (arm, types.SimpleNamespace(serial="X")))
+    probe.gravity_type(types.SimpleNamespace(lib_dir="", settle_sec=0, samples=2,
+                                             sample_period=0))
+    assert arm.types_set == [0, 1, current]       # MANUAL, OPTIMAL, then back
+    assert arm.type == current and arm.closed
+    assert "matches the start to 0.000 N*m (ok)" in capsys.readouterr().out

@@ -85,7 +85,10 @@ def test_rejects_bad_files(tmp_path, text, match):
 
 
 def test_resolves_bare_name_from_config_dir():
-    assert os.path.samefile(resolve_table_path("j4_ripple_arm0.csv"), ARM0_TABLE)
+    # The installed share/ copy wins when the package is built; otherwise the source tree's.
+    found = resolve_table_path("j4_ripple_arm0.csv")
+    assert os.path.basename(os.path.dirname(found)) == "config"
+    assert open(found).read() == open(ARM0_TABLE).read() or "install" in found
     with pytest.raises(FileNotFoundError, match="tried"):
         resolve_table_path("no_such_table.csv")
 

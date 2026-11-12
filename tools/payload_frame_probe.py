@@ -36,7 +36,13 @@ Subcommands:
            and with --validate scores all of them on poses the fit never
            saw. Needs zero_torque_sensors run at candle before recording.
 
-record needs only the SDK. Stop gen2_torque_node first (one USB session).
+  gravity-type
+           Which gravity model the firmware uses now: reads the estimate,
+           selects MANUAL_INPUT, then OPTIMAL (SetGravityType only -- no
+           gravity parameters are written), and switches back to whichever
+           matches the starting estimate. Use a bent pose, not candle.
+
+record and gravity-type need only the SDK. Stop gen2_torque_node first (one USB session).
 analyze and fit-payload need pinocchio and never touch the arm.
 
 Poses: a vertical point mass's position along gravity doesn't change any
@@ -115,15 +121,16 @@ def _sample(sdk, n: int, period: float) -> dict:
             "position_deg": mean(pos), "position_std_deg": std(pos)}
 
 
-def record(args) -> None:
+def _open_arm(lib_dir_arg: str):
+    """Connect like the bridge and torque_switch_probe; refuse if the arm is in
+    torque mode. Returns (sdk, device). Caller closes with sdk.close_api()."""
     from gen2_torque_control.kinova_sdk import (
         KinovaSdk, reexec_with_ld_library_path, resolve_lib_dir,
     )
 
-    lib_dir = resolve_lib_dir(args.lib_dir)
+    lib_dir = resolve_lib_dir(lib_dir_arg)
     reexec_with_ld_library_path(lib_dir)
     sdk = KinovaSdk(lib_dir)
-    # Same connect sequence as the bridge and torque_switch_probe.
     sdk.get_api_version()
     sdk.init_api()
     try:
@@ -138,7 +145,16 @@ def record(args) -> None:
         if sdk.get_trajectory_torque_mode() == 1:
             sys.exit("The arm is in torque mode. This probe runs in position mode only; "
                      "disable torque mode (or stop gen2_torque_node) first.")
+    except BaseException:
+        sdk.close_api()
+        raise
+    return sdk, devices[0]
 
+
+def record(args) -> None:
+    sdk, device = _open_arm(args.lib_dir)
+    devices = [device]
+    try:
         pos = sdk.get_angular_position()[:N_JOINTS]
         print(f"Arm {devices[0].serial}, pose (deg): {[round(p, 1) for p in pos]}")
         if all(abs(pos[j] - 180.0) < NEAR_CANDLE_DEG for j in BEND_JOINTS):
@@ -387,6 +403,85 @@ def analyze(args) -> None:
         print(f"   pose {k + 1}: {_fmt(row, w=7, p=3)}")
 
 
+# ── gravity-type ──────────────────────────────────────────────────────────────
+
+# Estimates closer than this (rms over joints 2-6, N*m) count as "the same model".
+SAME_MODEL_NM = 0.05
+
+
+def _rms_diff(a, b) -> float:
+    return math.sqrt(sum((x - y) ** 2 for x, y in zip(a[1:6], b[1:6])) / 5)
+
+
+def classify_gravity_type(start, manual, optimal) -> tuple[str, str]:
+    """(type to restore: 'MANUAL_INPUT' | 'OPTIMAL' | '', explanation) from the
+    estimate at the start and after selecting each type."""
+    dm, do = _rms_diff(start, manual), _rms_diff(start, optimal)
+    same = _rms_diff(manual, optimal)
+    if same < SAME_MODEL_NM:
+        return "", (f"MANUAL_INPUT and OPTIMAL give the same estimate (differ by {same:.3f} "
+                    "N*m): the two slots hold the same model, or SetGravityType had no "
+                    "effect. Left on OPTIMAL (the last type selected).")
+    if dm < SAME_MODEL_NM <= do:
+        return "MANUAL_INPUT", (f"The arm was using MANUAL_INPUT (start matches it to {dm:.3f} "
+                                f"N*m; OPTIMAL differs by {do:.3f}).")
+    if do < SAME_MODEL_NM <= dm:
+        return "OPTIMAL", (f"The arm was using OPTIMAL (start matches it to {do:.3f} N*m; "
+                           f"MANUAL_INPUT differs by {dm:.3f}).")
+    closer = "MANUAL_INPUT" if dm < do else "OPTIMAL"
+    return closer, (f"The start estimate matches neither type (MANUAL_INPUT off by {dm:.3f}, "
+                    f"OPTIMAL off by {do:.3f} N*m). Restored the closer one, {closer}, but the "
+                    "arm's original state is uncertain.")
+
+
+def gravity_type(args) -> None:
+    """Find which gravity model the firmware uses now. Only switches types with
+    SetGravityType -- never writes gravity parameters -- and switches back."""
+    from gen2_torque_control.kinova_sdk import MANUAL_INPUT, OPTIMAL, KinovaSdkError
+
+    types = {"MANUAL_INPUT": MANUAL_INPUT, "OPTIMAL": OPTIMAL}
+    sdk, device = _open_arm(args.lib_dir)
+    readings = {}
+    restore = None
+    try:
+        pos = sdk.get_angular_position()[:N_JOINTS]
+        print(f"Arm {device.serial}, pose (deg): {[round(p, 1) for p in pos]}")
+        if all(abs(pos[j] - 180.0) < NEAR_CANDLE_DEG for j in BEND_JOINTS):
+            print("WARNING: near candle -- gravity torques are small here, so different "
+                  "models may look alike. Bend joints 2/4/6 first.")
+
+        def read(label):
+            time.sleep(args.settle_sec)
+            s = _sample(sdk, args.samples, args.sample_period)
+            readings[label] = s["estimate"]
+            print(f"  {label:22s} " + " ".join(f"{v:7.3f}" for v in s["estimate"]))
+
+        print("Firmware gravity estimate (N*m), joints 1-7:")
+        read("start (current type)")
+        for name in ("MANUAL_INPUT", "OPTIMAL"):
+            try:
+                sdk.set_gravity_type(types[name])
+            except KinovaSdkError as exc:
+                print(f"  SetGravityType({name}) failed: {exc}")
+                raise
+            read(f"after {name}")
+        restore, why = classify_gravity_type(readings["start (current type)"],
+                                             readings["after MANUAL_INPUT"],
+                                             readings["after OPTIMAL"])
+        print("\n" + why)
+        if restore:
+            sdk.set_gravity_type(types[restore])
+            read(f"restored {restore}")
+            back = _rms_diff(readings["start (current type)"], readings[f"restored {restore}"])
+            print(f"Restored estimate matches the start to {back:.3f} N*m "
+                  f"({'ok' if back < SAME_MODEL_NM else 'MISMATCH'}).")
+    finally:
+        if restore is None and len(readings) > 1:
+            print("WARNING: stopped before deciding which type to restore. Readings so far: "
+                  f"{list(readings)}. The arm is on whichever type was selected last.")
+        sdk.close_api()
+
+
 # ── fit-payload ───────────────────────────────────────────────────────────────
 
 def load_entries(paths):
@@ -542,10 +637,18 @@ def main() -> None:
                     help="URDF frame the payload CoM is in (analyze found "
                          "j2s7s300_end_effector on arm -0)")
     fp.add_argument("--urdf", default=DEFAULT_URDF)
+    gt = sub.add_parser("gravity-type",
+                        help="find which gravity model (MANUAL_INPUT/OPTIMAL) the arm uses; "
+                             "switches types and back, never writes parameters")
+    gt.add_argument("--settle-sec", type=float, default=1.5)
+    gt.add_argument("--samples", type=int, default=20)
+    gt.add_argument("--sample-period", type=float, default=0.05)
+    gt.add_argument("--lib-dir", default="")
     args = ap.parse_args()
     if args.cmd == "fit-payload" and args.compare is None:
         args.compare = [[0.55, 0.0, 0.0, 0.0]]
-    {"record": record, "analyze": analyze, "fit-payload": fit_payload}[args.cmd](args)
+    {"record": record, "analyze": analyze, "fit-payload": fit_payload,
+     "gravity-type": gravity_type}[args.cmd](args)
 
 
 if __name__ == "__main__":
