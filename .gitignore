@@ -7,3 +7,7 @@ __pycache__/
 *.csv
 # ...except committed per-arm correction tables
 !config/*.csv
+# rosbag2 recordings (a bag directory holds metadata.yaml plus .db3/.mcap files)
+*.db3
+*.mcap
+metadata.yaml
