@@ -18,6 +18,10 @@ Mirrors gen3_torque_control's safety structure, adapted to the Gen2 SDK:
 * SetTorqueInactivityType(0): if commands stop for 250 ms the firmware
   itself falls back to position mode -- a backstop under this module's own
   cmd_timeout_sec watchdog.
+* Optional per-joint torque correction (torque_correction.py): an
+  angle-indexed offset added to the command in torque mode, to cancel a
+  joint's angle-dependent torque-sensor error (joint 4's 90-deg ripple on
+  arm -0). Off unless torque_correction_file is set.
 * The firmware can also leave torque mode on its own (the safety-factor
   velocity threshold). GetTrajectoryTorqueMode is polled while enabled so
   the published status never says ENABLED when the arm isn't in torque mode.
@@ -41,6 +45,7 @@ from gen2_torque_control.kinova_sdk import (
     ACTUATOR_ADDRESSES, DIRECTTORQUE, ERROR_NO_DEVICE_FOUND, IMPEDANCEANGULAR, IMPEDANCECARTESIAN,
     KinovaSdkError, KinovaSdkLoadError, ROBOT_TYPE_NAMES, SPHERICAL_7DOF_SERVICE,
 )
+from gen2_torque_control.torque_correction import TorqueCorrection, load_table_file
 from gen2_torque_control.torque_switch import TorqueSetup, configure, switch_and_confirm
 
 # Bound on waiting for _sdk_lock from anything on the disable/shutdown/
@@ -125,6 +130,7 @@ TORQUE_CONTROL_TYPES = {
     "impedance_cartesian": IMPEDANCECARTESIAN,
 }
 GRAVITY_TYPES = ("unchanged", "optimal", "manual")
+MAX_CORRECTION_SCALE = 1.5
 
 
 class Mode(enum.Enum):
@@ -192,6 +198,12 @@ class ControllerConfig:
     # matches d(position)/dt (kinova-ros's x2 made it read double, which
     # doubled springcontroller's velocity damping).
     velocity_scale: float = 1.0
+    # Angle-indexed per-joint torque offsets added to the command in torque
+    # mode (torque_correction.py). "": none.
+    torque_correction_file: str = ""
+    # Multiplies every offset. 0 turns the correction off without removing the
+    # file; 0.5 is a cautious first test.
+    torque_correction_scale: float = 1.0
 
     def validate(self) -> None:
         if len(self.torque_limit_nm) != self.n_joints:
@@ -215,6 +227,9 @@ class ControllerConfig:
             raise ValueError("gravity_payload must be [mass_kg, com_x, com_y, com_z].")
         if not 0.0 <= self.torque_safety_factor <= 1.0:
             raise ValueError("torque_safety_factor must be in [0, 1].")
+        if not 0.0 <= self.torque_correction_scale <= MAX_CORRECTION_SCALE:
+            raise ValueError(
+                f"torque_correction_scale must be in [0, {MAX_CORRECTION_SCALE}].")
 
 
 @dataclass
@@ -225,6 +240,9 @@ class Feedback:
     effort_nm: list[float]
     gravity_estimate_nm: Optional[list[float]]
     enabled: bool
+    # The torque correction for this pose (added to the command only while
+    # enabled); all zeros without a correction file.
+    correction_nm: list[float] = field(default_factory=list)
 
 
 def wrap_deg(angle: float) -> float:
@@ -266,6 +284,13 @@ class Gen2Controller:
     ) -> None:
         config.validate()
         self._cfg = config
+        self._correction: Optional[TorqueCorrection] = None
+        if config.torque_correction_file:
+            self._correction = TorqueCorrection(
+                load_table_file(config.torque_correction_file, config.n_joints),
+                config.torque_correction_scale, config.continuous_joints)
+            log.info(f"Torque correction from {config.torque_correction_file}: "
+                     f"{self._correction.describe()}")
         self._sdk_factory = sdk_factory
         self._log = log
         self._on_status = on_status
@@ -722,6 +747,7 @@ class Gen2Controller:
             mode = self._mode
             torques = list(self._desired_torques)
             last_cmd = self._last_cmd_time
+            prev_pos = self._last_position_deg
 
         if mode is Mode.TORQUE and self._watchdog_tripped(last_cmd):
             self._force_disable(
@@ -732,6 +758,9 @@ class Gen2Controller:
             with self._sdk_lock:
                 sdk = self._sdk
                 if mode is Mode.TORQUE:
+                    # Correction from the previous tick's pose (10 ms old), before
+                    # clamping so the limits still bound what's sent.
+                    torques = [t + c for t, c in zip(torques, self._correction_for(prev_pos))]
                     clamped = [max(-lim, min(lim, t))
                                for t, lim in zip(torques, self._cfg.torque_limit_nm)]
                     sdk.send_angular_torque_command(clamped)
@@ -785,6 +814,7 @@ class Gen2Controller:
             effort_nm=list(eff),
             gravity_estimate_nm=self._last_gravity_estimate,
             enabled=enabled,
+            correction_nm=self._correction_for(pos),
         ))
 
     def _update_silent_joints(self, pos, vel, eff) -> None:
@@ -884,6 +914,11 @@ class Gen2Controller:
             self._on_move_status(status)
 
     # ── Helpers ───────────────────────────────────────────────────────────────
+
+    def _correction_for(self, pos_deg) -> list[float]:
+        if self._correction is None:
+            return [0.0] * self._cfg.n_joints
+        return self._correction.offsets(pos_deg, self._cfg.n_joints)
 
     def _sdk_call_bounded(self, name: str, fn: Callable[[object], None]) -> bool:
         if self._sdk is None or not self._connected:

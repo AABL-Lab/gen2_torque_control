@@ -58,6 +58,7 @@ from gen2_torque_control.gripper import GripperManager
 from gen2_torque_control.robotiq_2f import DEFAULT_SLAVE_ID, Robotiq2F
 from gen2_torque_control.kinova_sdk import KinovaSdk, KinovaSdkLoadError, resolve_lib_dir
 from gen2_torque_control.ros_util import safe_publish
+from gen2_torque_control.torque_correction import resolve_table_path
 
 _DEFAULTS = ControllerConfig()
 
@@ -96,6 +97,10 @@ class Gen2TorqueControlNode(Node):
         # Empty int arrays can't be declared from a default; [-1] means none.
         self.declare_parameter("ignore_silent_joints", [-1])
         self.declare_parameter("velocity_scale", _DEFAULTS.velocity_scale)
+        # Angle-indexed torque offsets (torque_correction.py): a path, or a
+        # file name in this package's config/. "": none.
+        self.declare_parameter("torque_correction_file", _DEFAULTS.torque_correction_file)
+        self.declare_parameter("torque_correction_scale", _DEFAULTS.torque_correction_scale)
         # Robotiq 2F-85 on its own RS-485 link (USB-RS485 adapter), not the
         # Kinova SDK. udev/11-robotiq-2f85.rules makes /dev/robotiq_2f85.
         # "" = no gripper.
@@ -132,6 +137,9 @@ class Gen2TorqueControlNode(Node):
             candle_check_joints=list(p("candle_check_joints")),
             ignore_silent_joints=[j for j in p("ignore_silent_joints") if j >= 0],
             velocity_scale=p("velocity_scale"),
+            torque_correction_file=(resolve_table_path(p("torque_correction_file"))
+                                    if p("torque_correction_file") else ""),
+            torque_correction_scale=float(p("torque_correction_scale")),
         )
         if config.ignore_silent_joints:
             self.get_logger().warn(
@@ -150,6 +158,10 @@ class Gen2TorqueControlNode(Node):
         self._gravity_pub = self.create_publisher(
             JointState, "gen2_torque_control/firmware_gravity_torque", 10)
         self._last_gravity_estimate = None
+        # The correction for the current pose -- what the bridge adds to the
+        # command while enabled (zeros without a correction file).
+        self._correction_pub = self.create_publisher(
+            JointState, "gen2_torque_control/torque_correction", 10)
 
         self._controller = Gen2Controller(
             sdk_factory=lambda: KinovaSdk(lib_dir or None),
@@ -263,6 +275,12 @@ class Gen2TorqueControlNode(Node):
         # checked on hardware (gen3 turned out to need a negation).
         msg.effort = list(fb.effort_nm)
         self._publish(self._js_pub, msg)
+
+        cmsg = JointState()
+        cmsg.header.stamp = msg.header.stamp
+        cmsg.name = list(self._joint_names)
+        cmsg.effort = list(fb.correction_nm)
+        self._publish(self._correction_pub, cmsg)
 
         estimate = fb.gravity_estimate_nm
         if estimate is not None and estimate is not self._last_gravity_estimate:

@@ -5,3 +5,5 @@ __pycache__/
 # Recorded probe/sweep data (payload_frame_probe.py logs, joint_sweep.py CSVs)
 *.jsonl
 *.csv
+# ...except committed per-arm correction tables
+!config/*.csv

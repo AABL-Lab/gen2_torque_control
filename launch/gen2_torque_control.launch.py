@@ -22,6 +22,9 @@ def _bridge_node(context, *args, **kwargs):
         parameters=[{
             "kinova_lib_dir": lib_dir,
             "gravity_payload": LaunchConfiguration("gravity_payload"),
+            "torque_correction_file": LaunchConfiguration("torque_correction_file"),
+            "torque_correction_scale": float(
+                LaunchConfiguration("torque_correction_scale").perform(context)),
             "ignore_silent_joints": LaunchConfiguration("ignore_silent_joints"),
             "torque_robot_protection": LaunchConfiguration("torque_robot_protection"),
             "gripper_port": LaunchConfiguration("gripper_port"),
@@ -51,6 +54,14 @@ def generate_launch_description():
             "gravity_payload", default_value="[0.55, 0.0, 0.0, 0.0]",
             description="Firmware gravity payload [mass_kg, com_x, com_y, com_z] "
                         "(adaptor + Robotiq 2F-85)"),
+        DeclareLaunchArgument(
+            "torque_correction_file", default_value="",
+            description="Angle-indexed torque correction table: a path, or a file name in "
+                        "this package's config/ (e.g. j4_ripple_arm0.csv). '' = none."),
+        DeclareLaunchArgument(
+            "torque_correction_scale", default_value="1.0",
+            description="Multiplies the correction table's offsets, 0..1.5 "
+                        "(0 = off, 0.5 = cautious first test)."),
         DeclareLaunchArgument(
             "ignore_silent_joints", default_value="[-1]",
             description="0-based joints allowed to report no data without blocking "
