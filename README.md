@@ -267,14 +267,15 @@ Zero the torque sensors at candle first: their zero shifts between days.
 
 ## Torque correction tables
 
-Joints 3 and 4 on arm -0 have a torque-sensor error that depends on the joint's own angle: a ripple that repeats every 90° and doesn't change with load (found with `joint_sweep.py`, 2026-11-11/12). It's about ±1.2 N·m on joint 4 and −0.9..+0.65 N·m on joint 3. In torque mode the firmware drives the *sensor reading* to the gravity estimate plus the command. The joint therefore receives the opposite of that error as real torque. At joint 4 that's enough to swing the forearm by itself.
+Joints 1, 3 and 4 on arm -0 have a torque-sensor error that depends on the joint's own angle: a ripple that repeats every 90° and doesn't change with load (found with `joint_sweep.py`, 2026-11-11/12). It's about ±1.2 N·m on joint 4, −0.9..+0.65 N·m on joint 3 and −0.56..+0.41 N·m on joint 1. Joint 1's pattern is less regular than the others' 90° repeat. In torque mode the firmware drives the *sensor reading* to the gravity estimate plus the command. The joint therefore receives the opposite of that error as real torque. At joint 4 that's enough to swing the forearm by itself.
 
 The bridge can add a per-joint, angle-indexed offset to the command in torque mode to cancel it:
 
 - `torque_correction_file`: a path, or a file name in this package's `config/`. `''` (the default) means no correction.
   - `config/ripple_arm0.csv` holds arm -0's tables:
     - joint 4 covers 60–300° (swept with its axis vertical) and fades to zero within 10° outside that range;
-    - joint 3 covers the full turn (swept at candle, where its axis is vertical) and wraps from 350° back to 0°.
+    - joint 3 covers the full turn (swept at candle, where its axis is vertical) and wraps from 350° back to 0°;
+    - joint 1 likewise covers the full turn at candle. Its ripple is smaller (−0.56..+0.41 N·m) and less regular.
   - On the `gravity_s1` pose list's held-out poses, the tables bring the error on joints 3 and 4 down to about 0.2 N·m.
 - `torque_correction_scale` (0..1.5, default 1.0): multiplies every offset. Use 0.5 for a cautious first test; 0 turns it off.
 - `gen2_torque_control/torque_correction` (`JointState` effort) publishes the correction for the current pose at the feedback rate, whether or not torque mode is on. The bridge adds it to the command only while enabled, before the torque limits are applied.

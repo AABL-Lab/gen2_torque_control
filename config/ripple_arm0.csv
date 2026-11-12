@@ -3,9 +3,46 @@
 # offset = mean(measured - firmware gravity estimate) per sweep stop.
 # Joint 4: j4_sweep_flat.csv (# payload_assumed 0.56 0.0 0.0 -0.159 base_deg 156.0 86.0 90.0 140.0 127.0 97.0 147.0); largest up/down spread 0.155 N*m.
 # Joint 3: j3_sweep_candle.csv (# payload_assumed 0.56 0.0 0.0 -0.159 base_deg 156.0 180.0 180.0 180.0 180.0 180.0 180.0); largest up/down spread 0.068 N*m.
+# Joint 1: j1_sweep_candle.csv (# payload_assumed 0.56 0.0 0.0 -0.159 base_deg 156.0 180.0 180.0 180.0 180.0 180.0 180.0); largest up/down spread 0.107 N*m.
 # Built 2026-11-12.
-# Arm -0. Joint 4: joint 4's axis vertical (156 86 90 x 127 97 147 deg); load-independent, checked against j4_sweep_loaded.csv. Joint 3: at candle (axis vertical, no gravity load). Both validated on the gravity_s1 pose list.
+# Arm -0. Joint 4: joint 4's axis vertical (156 86 90 x 127 97 147 deg); load-independent, checked against j4_sweep_loaded.csv. Joints 1 and 3: at candle (axis vertical, no gravity load). Joints 3 and 4 validated on the gravity_s1 pose list; joint 1 (fixed there) checked by its up/down repeatability only.
 joint,angle_deg,offset_nm
+1,0.12,-0.064
+1,10.02,-0.215
+1,20.02,0.020
+1,30.01,0.349
+1,40.00,0.228
+1,50.01,-0.296
+1,60.01,-0.556
+1,70.02,-0.493
+1,80.02,-0.324
+1,90.02,-0.365
+1,100.02,-0.422
+1,110.02,-0.043
+1,120.01,0.365
+1,129.99,0.405
+1,140.03,0.046
+1,150.01,-0.139
+1,160.02,0.025
+1,170.01,0.042
+1,180.00,-0.206
+1,189.98,-0.383
+1,200.02,-0.190
+1,210.01,0.077
+1,220.00,-0.022
+1,230.03,-0.361
+1,240.01,-0.446
+1,250.00,-0.243
+1,260.02,-0.019
+1,270.01,-0.167
+1,280.00,-0.366
+1,290.02,-0.191
+1,300.00,0.083
+1,309.99,0.127
+1,320.02,-0.165
+1,330.01,-0.343
+1,340.00,-0.143
+1,349.91,0.089
 3,0.14,-0.005
 3,10.02,-0.802
 3,20.01,-0.827

@@ -95,10 +95,10 @@ def test_resolves_bare_name_from_config_dir():
 
 def test_arm0_table_loads():
     tables = load_table_file(ARM0_TABLE, 7)
-    assert sorted(tables) == [2, 3]                  # joints 3 and 4
+    assert sorted(tables) == [0, 2, 3]               # joints 1, 3 and 4
     assert tables[3].offset(150.0) == pytest.approx(-2.239, abs=0.01)
     c = TorqueCorrection(tables, continuous_joints=[0, 2, 4, 6])
-    assert c.tables[2].periodic and not c.tables[3].periodic
+    assert c.tables[0].periodic and c.tables[2].periodic and not c.tables[3].periodic
 
 
 def test_periodic_table_wraps():
