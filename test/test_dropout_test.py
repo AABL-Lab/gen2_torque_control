@@ -88,7 +88,7 @@ def test_window_and_summary():
     mon.on_status(False, 11.2)
     s = mon.summary()
     assert s["firmware_drops"] == 1 and s["drops"] == 1
-    assert s["torque_on_sec"] == 4.0
+    assert s["torque_on_sec"] == 10.1                # 4.0 before the drop + 6.1 after
     assert "reached" in s["stop_reason"]
 
 
@@ -105,3 +105,15 @@ def test_max_reenables():
             mon.on_status(True, 11.0)
         else:
             assert act == "stop" and "re-enables reached" in mon.stop_reason
+
+
+def test_clean_window_counts_all_torque_on_time():
+    """No drops at all: the whole window still counts (it read 0.0 s once)."""
+    mon = dt.Monitor(duration_sec=120)
+    _start(mon, 0.0)                                 # enabled at 0.7
+    assert mon.tick(100.0) is None
+    assert mon.tick(120.8) == "disable"
+    mon.on_status(False, 120.9)
+    s = mon.summary()
+    assert s["torque_on_sec"] == 120.1 and s["drops"] == 0
+    assert s["firmware_drops_per_min"] == 0.0

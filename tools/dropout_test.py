@@ -146,8 +146,12 @@ class Monitor:
             return 0.0
         return max(angle_diff(a, b) for a, b in zip(self.pose, self.start_pose))
 
-    def _stop(self, why, enabled):
+    def _stop(self, why, enabled, now=None):
         self.stop_reason = why
+        if enabled and self.enabled_since is not None and now is not None:
+            # Count the stretch that's ending -- our own disable isn't a drop.
+            self.torque_on_sec += now - self.enabled_since
+            self.enabled_since = None
         self.state = "stopping" if enabled else "done"
         return "disable" if enabled else "stop"
 
@@ -162,12 +166,14 @@ class Monitor:
         if self.state == "enabled":
             on = self.torque_on_sec + (now - self.enabled_since)
             if self.vel and max(abs(v) for v in self.vel) > self.max_vel_deg_s:
-                return self._stop(f"a joint moved faster than {self.max_vel_deg_s} deg/s", True)
+                return self._stop(f"a joint moved faster than {self.max_vel_deg_s} deg/s", True,
+                                  now)
             if self._stray() > self.stray_deg:
                 return self._stop(f"the arm strayed {self._stray():.1f} deg from the start pose",
-                                  True)
+                                  True, now)
             if on >= self.duration_sec:
-                return self._stop(f"{self.duration_sec:.0f} s of torque-on time reached", True)
+                return self._stop(f"{self.duration_sec:.0f} s of torque-on time reached", True,
+                                  now)
             return None
         if self.state == "settling":
             last = self.drops[-1]
