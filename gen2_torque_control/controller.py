@@ -846,11 +846,7 @@ class Gen2Controller:
                      f"{time.time() - diag['time']:.1f}s before." if diag else "")
             self._force_disable(
                 f"The arm left torque mode on its own {since:.2f}s after enable "
-                f"(GetTrajectoryTorqueMode = {firmware_mode}).{temps} Kinova's documented "
-                "causes: measured vs computed gravity torques too different (zero the "
-                "torque sensors at candle; check gravity_payload), the torque "
-                "safety-factor velocity threshold, or the firmware's command-"
-                "inactivity timeout")
+                f"(GetTrajectoryTorqueMode = {firmware_mode}).{temps}")
             mode = Mode.IDLE
 
         self._update_silent_joints(pos, vel, eff)
