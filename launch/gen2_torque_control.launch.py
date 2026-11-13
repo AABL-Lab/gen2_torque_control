@@ -25,6 +25,9 @@ def _bridge_node(context, *args, **kwargs):
             "torque_correction_file": LaunchConfiguration("torque_correction_file"),
             "torque_correction_scale": float(
                 LaunchConfiguration("torque_correction_scale").perform(context)),
+            "gravity_correction_file": LaunchConfiguration("gravity_correction_file"),
+            "gravity_correction_scale": float(
+                LaunchConfiguration("gravity_correction_scale").perform(context)),
             "ignore_silent_joints": LaunchConfiguration("ignore_silent_joints"),
             "torque_robot_protection": LaunchConfiguration("torque_robot_protection"),
             "gripper_port": LaunchConfiguration("gripper_port"),
@@ -62,6 +65,15 @@ def generate_launch_description():
             "torque_correction_scale", default_value="1.0",
             description="Multiplies the correction table's offsets, 0..1.5 "
                         "(0 = off, 0.5 = cautious first test)."),
+        DeclareLaunchArgument(
+            "gravity_correction_file", default_value="",
+            description="Pinocchio correction to the firmware's gravity model: a path, or a "
+                        "file name in config/ (e.g. gravity_correction_arm0.json). '' = none. "
+                        "gravity_payload must match the payload it was fitted for."),
+        DeclareLaunchArgument(
+            "gravity_correction_scale", default_value="1.0",
+            description="Multiplies the gravity correction, 0..1.5 (0 = off, 0.5 = cautious "
+                        "first test)."),
         DeclareLaunchArgument(
             "ignore_silent_joints", default_value="[-1]",
             description="0-based joints allowed to report no data without blocking "

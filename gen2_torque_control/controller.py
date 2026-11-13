@@ -22,6 +22,10 @@ Mirrors gen3_torque_control's safety structure, adapted to the Gen2 SDK:
   angle-indexed offset added to the command in torque mode, to cancel a
   joint's angle-dependent torque-sensor error (joint 4's 90-deg ripple on
   arm -0). Off unless torque_correction_file is set.
+* Optional gravity correction (gravity_correction.py): a pinocchio-model
+  torque added in torque mode to correct the firmware's own gravity model
+  without changing it. Off unless gravity_correction_file is set; refuses to
+  start if gravity_payload differs from the payload it was fitted for.
 * The firmware can also leave torque mode on its own (the safety-factor
   velocity threshold). GetTrajectoryTorqueMode is polled while enabled so
   the published status never says ENABLED when the arm isn't in torque mode.
@@ -45,6 +49,7 @@ from gen2_torque_control.kinova_sdk import (
     ACTUATOR_ADDRESSES, DIRECTTORQUE, ERROR_NO_DEVICE_FOUND, IMPEDANCEANGULAR, IMPEDANCECARTESIAN,
     KinovaSdkError, KinovaSdkLoadError, ROBOT_TYPE_NAMES, SPHERICAL_7DOF_SERVICE,
 )
+from gen2_torque_control.gravity_correction import GravityCorrection, load_gravity_correction
 from gen2_torque_control.torque_correction import TorqueCorrection, load_table_file
 from gen2_torque_control.torque_switch import TorqueSetup, configure, switch_and_confirm
 
@@ -204,6 +209,10 @@ class ControllerConfig:
     # Multiplies every offset. 0 turns the correction off without removing the
     # file; 0.5 is a cautious first test.
     torque_correction_scale: float = 1.0
+    # Pinocchio-model correction to the firmware's gravity model, added to the
+    # command in torque mode (gravity_correction.py). "": none.
+    gravity_correction_file: str = ""
+    gravity_correction_scale: float = 1.0
 
     def validate(self) -> None:
         if len(self.torque_limit_nm) != self.n_joints:
@@ -230,6 +239,9 @@ class ControllerConfig:
         if not 0.0 <= self.torque_correction_scale <= MAX_CORRECTION_SCALE:
             raise ValueError(
                 f"torque_correction_scale must be in [0, {MAX_CORRECTION_SCALE}].")
+        if not 0.0 <= self.gravity_correction_scale <= MAX_CORRECTION_SCALE:
+            raise ValueError(
+                f"gravity_correction_scale must be in [0, {MAX_CORRECTION_SCALE}].")
 
 
 @dataclass
@@ -243,6 +255,8 @@ class Feedback:
     # The torque correction for this pose (added to the command only while
     # enabled); all zeros without a correction file.
     correction_nm: list[float] = field(default_factory=list)
+    # The gravity correction for this pose, likewise.
+    gravity_correction_nm: list[float] = field(default_factory=list)
 
 
 def wrap_deg(angle: float) -> float:
@@ -291,6 +305,23 @@ class Gen2Controller:
                 config.torque_correction_scale, config.continuous_joints)
             log.info(f"Torque correction from {config.torque_correction_file}: "
                      f"{self._correction.describe()}")
+        self._gravity_correction: Optional[GravityCorrection] = None
+        if config.gravity_correction_file:
+            gcorr = load_gravity_correction(config.gravity_correction_file, config.n_joints,
+                                            config.gravity_correction_scale)
+            if not gcorr.payload_matches(config.gravity_payload):
+                raise ValueError(
+                    f"{config.gravity_correction_file} was fitted for gravity payload "
+                    f"{gcorr.payload}, but gravity_payload is {config.gravity_payload}. "
+                    "The correction is only right with the payload it was fitted for: "
+                    "set gravity_payload to match, or refit "
+                    "(tools/fit_gravity_correction.py --payload).")
+            self._gravity_correction = gcorr
+            log.info(f"Gravity correction from {config.gravity_correction_file}: "
+                     f"{gcorr.describe()}")
+            if not gcorr.meta.get("recorded_payload_checked", False):
+                log.warn("The gravity correction's recorded payload wasn't checked on the "
+                         "arm (see its note); treat it as provisional.")
         self._sdk_factory = sdk_factory
         self._log = log
         self._on_status = on_status
@@ -760,7 +791,9 @@ class Gen2Controller:
                 if mode is Mode.TORQUE:
                     # Correction from the previous tick's pose (10 ms old), before
                     # clamping so the limits still bound what's sent.
-                    torques = [t + c for t, c in zip(torques, self._correction_for(prev_pos))]
+                    torques = [t + c + g for t, c, g in zip(
+                        torques, self._correction_for(prev_pos),
+                        self._gravity_correction_for(prev_pos))]
                     clamped = [max(-lim, min(lim, t))
                                for t, lim in zip(torques, self._cfg.torque_limit_nm)]
                     sdk.send_angular_torque_command(clamped)
@@ -815,6 +848,7 @@ class Gen2Controller:
             gravity_estimate_nm=self._last_gravity_estimate,
             enabled=enabled,
             correction_nm=self._correction_for(pos),
+            gravity_correction_nm=self._gravity_correction_for(pos),
         ))
 
     def _update_silent_joints(self, pos, vel, eff) -> None:
@@ -919,6 +953,11 @@ class Gen2Controller:
         if self._correction is None:
             return [0.0] * self._cfg.n_joints
         return self._correction.offsets(pos_deg, self._cfg.n_joints)
+
+    def _gravity_correction_for(self, pos_deg) -> list[float]:
+        if self._gravity_correction is None:
+            return [0.0] * self._cfg.n_joints
+        return self._gravity_correction.offsets_for(pos_deg)
 
     def _sdk_call_bounded(self, name: str, fn: Callable[[object], None]) -> bool:
         if self._sdk is None or not self._connected:

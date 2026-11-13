@@ -101,6 +101,10 @@ class Gen2TorqueControlNode(Node):
         # file name in this package's config/. "": none.
         self.declare_parameter("torque_correction_file", _DEFAULTS.torque_correction_file)
         self.declare_parameter("torque_correction_scale", _DEFAULTS.torque_correction_scale)
+        # Pinocchio correction to the firmware's gravity model
+        # (gravity_correction.py): a path, or a file name in config/. "": none.
+        self.declare_parameter("gravity_correction_file", _DEFAULTS.gravity_correction_file)
+        self.declare_parameter("gravity_correction_scale", _DEFAULTS.gravity_correction_scale)
         # Robotiq 2F-85 on its own RS-485 link (USB-RS485 adapter), not the
         # Kinova SDK. udev/11-robotiq-2f85.rules makes /dev/robotiq_2f85.
         # "" = no gripper.
@@ -140,6 +144,9 @@ class Gen2TorqueControlNode(Node):
             torque_correction_file=(resolve_table_path(p("torque_correction_file"))
                                     if p("torque_correction_file") else ""),
             torque_correction_scale=float(p("torque_correction_scale")),
+            gravity_correction_file=(resolve_table_path(p("gravity_correction_file"))
+                                     if p("gravity_correction_file") else ""),
+            gravity_correction_scale=float(p("gravity_correction_scale")),
         )
         if config.ignore_silent_joints:
             self.get_logger().warn(
@@ -162,6 +169,8 @@ class Gen2TorqueControlNode(Node):
         # command while enabled (zeros without a correction file).
         self._correction_pub = self.create_publisher(
             JointState, "gen2_torque_control/torque_correction", 10)
+        self._gravity_correction_pub = self.create_publisher(
+            JointState, "gen2_torque_control/gravity_correction", 10)
 
         self._controller = Gen2Controller(
             sdk_factory=lambda: KinovaSdk(lib_dir or None),
@@ -281,6 +290,11 @@ class Gen2TorqueControlNode(Node):
         cmsg.name = list(self._joint_names)
         cmsg.effort = list(fb.correction_nm)
         self._publish(self._correction_pub, cmsg)
+        gcmsg = JointState()
+        gcmsg.header.stamp = msg.header.stamp
+        gcmsg.name = list(self._joint_names)
+        gcmsg.effort = list(fb.gravity_correction_nm)
+        self._publish(self._gravity_correction_pub, gcmsg)
 
         estimate = fb.gravity_estimate_nm
         if estimate is not None and estimate is not self._last_gravity_estimate:

@@ -292,6 +292,44 @@ python3 tools/make_correction_table.py j4_sweep_flat.csv config/ripple_arm0.csv 
 ```
 Sweep where the joint carries little gravity load, so the table holds the sensor error rather than a gravity-model error. For joint 4 that's `joint_sweep.py`'s default pose. For the continuous joints (1, 3, 5, 7) it's candle, where their axes are vertical. Rebuild the package after changing `config/`, since tables are installed into the package's share directory.
 
+## Gravity correction (no firmware changes)
+
+The firmware's `OPTIMAL` gravity model on arm -0 is off by up to about 1 N·m on joints 2–4. Its parameters can't be read back, and writing new ones is permanent. So instead of changing it, the bridge can add a correction in torque mode:
+
+```
+c(q) = Y(q) · θ + offsets
+```
+
+- `Y(q)` is pinocchio's gravity regressor for `config/gen2_kinova_flat.urdf` (a copy of springcontroller's stock j2s7s300 URDF; only its kinematics are used).
+- θ and the offsets are fitted to *measured − ripple correction − firmware estimate* over a pose-list sweep.
+
+On the `gravity_s1` held-out poses this takes joints 2–6 from 1.10 / 0.35 / 0.51 / 0.07 / 0.14 N·m (firmware model + ripple tables) to 0.23 / 0.21 / 0.27 / 0.08 / 0.06 N·m.
+
+Parameters, both off by default:
+- `gravity_correction_file`: a path, or a file name in `config/` (`gravity_correction_arm0.json`).
+- `gravity_correction_scale` (0..1.5): 0.5 for a cautious first test.
+- `gen2_torque_control/gravity_correction` publishes the correction for the current pose.
+
+**It's only right under the conditions it was fitted for:**
+- The firmware's gravity model is unchanged (`gravity_type: unchanged`).
+- The bridge enables with the same `gravity_payload` the file was fitted for. The bridge **refuses to start** otherwise.
+- The torque sensors were zeroed at candle in the same session. The fitted per-joint offsets assume it; `--no-offsets` drops them.
+
+To fit or refit it:
+```
+python3 tools/fit_gravity_correction.py config/gravity_correction_arm0.json gravity_s1.csv \
+    --payload 0.56 0 0 -0.159 --recorded-payload KG 0 0 CZ [--recorded-payload-checked]
+```
+- `--payload` is the payload you'll enable with.
+- `--recorded-payload` is the payload the firmware *actually* held while the sweep was recorded. The sweep's CSV header only says what `joint_sweep.py` was told, so the tool doesn't trust it.
+- A mass on the payload frame's z axis lies within the same model, so the tool converts between the two payloads exactly.
+
+To find the recorded payload: go to a sweep pose where the payload makes a big difference (for `gravity_s1`, pose 15), run `payload_frame_probe.py record` there, then:
+```
+python3 tools/infer_recorded_payload.py gravity_s1.csv payload_check.jsonl
+```
+It prints the payload and the refit command. Until a file has been fitted with `--recorded-payload-checked`, the bridge logs that it is provisional.
+
 ## Tests
 
 ```
