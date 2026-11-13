@@ -717,8 +717,14 @@ class Gen2Controller:
                                f"reported torque mode ({result.describe()}) -- staying in "
                                "position mode. tools/torque_switch_probe.py tests which "
                                "setup step is responsible.")
+            prot = ("firmware default" if cfg.torque_robot_protection < 0
+                    else cfg.torque_robot_protection)
             return True, (f"Torque control ENABLED ({cfg.torque_control_type}, "
-                          f"payload {cfg.gravity_payload[0]:.2f} kg, "
+                          f"payload {cfg.gravity_payload[0]:.2f} kg, robot protection {prot}, "
+                          f"ripple x{cfg.torque_correction_scale:g}"
+                          f"{'' if self._correction else ' (none)'}, gravity correction "
+                          f"x{cfg.gravity_correction_scale:g}"
+                          f"{'' if self._gravity_correction else ' (none)'}, "
                           f"confirmed after {result.waited_sec:.2f}s).")
         except Exception as exc:
             try:
