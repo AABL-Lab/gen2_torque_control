@@ -330,6 +330,22 @@ python3 tools/infer_recorded_payload.py gravity_s1.csv payload_check.jsonl
 ```
 It prints the payload and the refit command. Until a file has been fitted with `--recorded-payload-checked`, the bridge logs that it is provisional.
 
+## Drop-out rate test
+
+The firmware sometimes leaves torque mode on its own (`The arm left torque mode on its own … GetTrajectoryTorqueMode = 0`), even with the arm still. On arm -0 at a fixed pose and fixed settings, the times varied from 4 to more than 80 s. So compare settings by **rate**, not by a single hold.
+
+`tools/dropout_test.py` is its own command source: it streams zero torques, so don't run another publisher. It:
+- enables torque mode and records each drop-out with its reason (firmware or watchdog, read from the bridge's `/rosout`),
+- re-enables after each drop-out, but only once the arm has been still for 2 s and is within 2° of where it started,
+- stops after `--duration` seconds of torque-on time (default 120), after `--max-reenables`, or on Ctrl-C, always disabling first,
+- disables and stops if a joint moves faster than 20°/s or strays more than 15° from the start pose,
+- appends every drop-out and a per-run summary to `dropouts.csv`.
+
+```
+ros2 launch gen2_torque_control gen2_torque_control.launch.py ... torque_robot_protection:=0
+python3 tools/dropout_test.py --label prot0_hold6
+```
+
 ## Tests
 
 ```
