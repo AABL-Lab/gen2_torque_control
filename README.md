@@ -34,6 +34,7 @@ the Gen3 through `gen3_torque_control`.
 | `gen2_torque_control/clear_faults` | `Trigger` | restarts the SDK control API (Gen2 has no fault-clear call) |
 | `gen2_torque_control/zero_torque_sensors` | `Trigger` | candle pose only (joints 1–6 at π ± 0.09 rad; joint 7 is vertical there, so it isn't checked), and only once the arm has been still for 1 s: velocities < 0.3°/s, joints 1–6 within 0.1°, joint torques varying < 0.3 N·m. Catches zeroing while the arm still rings after a move, or while a loose base is still rocking. It doesn't catch a base that has settled at a tilt. |
 | `gen2_torque_control/firmware_gravity_torque` | `JointState` (effort) | firmware's own gravity-torque estimate, 10 Hz |
+| `gen2_torque_control/diagnostics` | `String` (JSON) | 1 Hz: actuator temperatures (°C), motor currents (A), base voltage/current, `enabled`. The latest temperatures are also quoted in the bridge's firmware drop-out message. `diagnostics_every` (default 100 ticks); 0 turns it off. |
 | `gen2_torque_control/gripper_command` | `SetBool` | true = close, false = open; returns once the move starts. Refused until activated |
 | `gen2_torque_control/gripper_activate` | `Trigger` | starts activation in the background -- **the jaws sweep fully open and closed** |
 | `gen2_torque_control/gripper_status` | `String` (JSON) | every `gripper_poll_sec` (0.5 s): `connected`, `activated`, `activating`, `object`, `position` (0 open..255 closed), `fault`, `error` |
@@ -339,7 +340,7 @@ The firmware sometimes leaves torque mode on its own (`The arm left torque mode 
 - re-enables after each drop-out, but only once the arm has been still for 2 s and is within 2° of where it started,
 - stops after `--duration` seconds of torque-on time (default 120), after `--max-reenables`, or on Ctrl-C, always disabling first,
 - disables and stops if a joint moves faster than 20°/s or strays more than 15° from the start pose,
-- appends every drop-out and a per-run summary to `dropouts.csv`.
+- appends every drop-out and a per-run summary to `dropouts.csv`, with the actuator temperatures at each drop-out and at the start and end of the run (from `gen2_torque_control/diagnostics`).
 
 ```
 ros2 launch gen2_torque_control gen2_torque_control.launch.py ... torque_robot_protection:=0

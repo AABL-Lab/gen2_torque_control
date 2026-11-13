@@ -17,6 +17,7 @@ def test_struct_sizes_match_headers():
     assert ctypes.sizeof(k.TrajectoryPoint) == 120
     assert ctypes.sizeof(k.UserPosition) == 76
     assert ctypes.sizeof(k.AngularPosition) == 40
+    assert ctypes.sizeof(k.SensorsInfo) == 60
     assert ctypes.sizeof(k.KinovaDevice) == 60
     assert ctypes.sizeof(k.TrajectoryFIFO) == 12
     assert ctypes.sizeof(k.QuickStatus) == 14

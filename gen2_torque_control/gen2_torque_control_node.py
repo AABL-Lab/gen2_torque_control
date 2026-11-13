@@ -18,6 +18,7 @@ interface shape as gen3_torque_control, under a gen2_torque_control/ prefix:
   gen2_torque_control/gripper_activate    ← std_srvs/Trigger (jaws sweep open/closed)
   gen2_torque_control/gripper_status      → String JSON, gripper_poll_sec
   gen2_torque_control/zero_torque_sensors ← std_srvs/Trigger (candle pose only)
+  gen2_torque_control/diagnostics         → String JSON, 1 Hz: actuator temps, motor currents
   gen2_torque_control/firmware_gravity_torque → JointState (effort = firmware gravity estimate)
 
 Gravity compensation is done by the arm's firmware in torque mode, not by
@@ -171,6 +172,10 @@ class Gen2TorqueControlNode(Node):
             JointState, "gen2_torque_control/torque_correction", 10)
         self._gravity_correction_pub = self.create_publisher(
             JointState, "gen2_torque_control/gravity_correction", 10)
+        # Actuator temperatures, motor currents, base voltage/current: JSON, 1 Hz.
+        self._diagnostics_pub = self.create_publisher(
+            String, "gen2_torque_control/diagnostics", 10)
+        self._last_diagnostics = None
 
         self._controller = Gen2Controller(
             sdk_factory=lambda: KinovaSdk(lib_dir or None),
@@ -295,6 +300,11 @@ class Gen2TorqueControlNode(Node):
         gcmsg.name = list(self._joint_names)
         gcmsg.effort = list(fb.gravity_correction_nm)
         self._publish(self._gravity_correction_pub, gcmsg)
+
+        if fb.diagnostics is not None and fb.diagnostics is not self._last_diagnostics:
+            self._last_diagnostics = fb.diagnostics
+            self._publish(self._diagnostics_pub,
+                          String(data=json.dumps(dict(fb.diagnostics, enabled=fb.enabled))))
 
         estimate = fb.gravity_estimate_nm
         if estimate is not None and estimate is not self._last_gravity_estimate:

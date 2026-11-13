@@ -17,6 +17,8 @@ class FakeSdk:
         self.velocity = [0.0] * 7
         self.force = [0.0] * 7
         self.gravity = [0.0] * 7
+        self.current = [0.0] * 7
+        self.temps = [30.0] * 7
         self.last_torque_cmd = None
         self.fail: set[str] = set()       # method names that raise
         self.refuse_torque_mode = False   # SwitchTrajectoryTorque accepted, mode stays 0
@@ -100,6 +102,15 @@ class FakeSdk:
     def get_angular_torque_gravity_estimation(self):
         self._rec("get_angular_torque_gravity_estimation")
         return list(self.gravity)
+
+    def get_angular_current(self):
+        self._rec("get_angular_current")
+        return list(self.current)
+
+    def get_sensors_info(self):
+        self._rec("get_sensors_info")
+        return {"voltage_v": 24.0, "current_a": 0.5, "accel": [0.0, 0.0, -1.0],
+                "actuator_temp_c": list(self.temps), "finger_temp_c": [0.0] * 3}
 
     def send_angular_position(self, target, s1, s2):
         self._rec("send_angular_position")

@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import math
 import os
 import sys
@@ -45,6 +46,7 @@ N_JOINTS = 7
 CMD_TOPIC = "/gen2/joint_torque_command"
 JS_TOPIC = "/gen2/joint_states_lowlevel"
 STATUS_TOPIC = "/gen2_torque_control/status"
+DIAG_TOPIC = "/gen2_torque_control/diagnostics"
 ENABLE_SRV = "/gen2_torque_control/enable"
 PRIME_SEC = 0.5           # zeros streaming before the first enable (the bridge requires it)
 ENABLE_TIMEOUT_SEC = 3.0
@@ -72,6 +74,7 @@ class Drop:
     reason: Optional[str]     # None until the bridge's log line arrives
     pose_deg: list
     at: float = 0.0           # wall time of the drop
+    temps_c: Optional[list] = None   # actuator temperatures at the last reading
 
 
 # The reason arrives on /rosout, the status change on its own topic: either
@@ -103,6 +106,8 @@ class Monitor:
     drops: list = field(default_factory=list)
     stop_reason: str = ""
     t0: Optional[float] = None
+    temps_first: Optional[list] = None
+    temps_last: Optional[list] = None
 
     # -- inputs ---------------------------------------------------------------
     def on_joints(self, pos_deg, vel_deg_s, now):
@@ -114,6 +119,12 @@ class Monitor:
                 self.still_since = now
         else:
             self.still_since = None
+
+    def on_diag(self, temps_c):
+        temps = [round(t, 1) for t in temps_c]
+        if self.temps_first is None:
+            self.temps_first = temps
+        self.temps_last = temps
 
     def on_log(self, text):
         reason = classify(text)
@@ -133,7 +144,8 @@ class Monitor:
             dt = now - self.enabled_since
             self.torque_on_sec += dt
             self.drops.append(Drop(round(dt, 2), self.pending_reason,
-                                   [round(p, 1) for p in (self.pose or [])], now))
+                                   [round(p, 1) for p in (self.pose or [])], now,
+                                   self.temps_last))
             self.pending_reason = None
             self.enabled_since = None
             self.state = "settling"
@@ -209,6 +221,8 @@ class Monitor:
             "mean_sec_to_firmware_drop": (round(sum(d.t_enabled_sec for d in fw) / len(fw), 1)
                                           if fw else None),
             "stop_reason": self.stop_reason,
+            "temps_start_c": self.temps_first,
+            "temps_end_c": self.temps_last,
         }
 
 
@@ -242,9 +256,16 @@ def run(args) -> None:
         if "gen2_torque" in msg.name:
             mon.on_log(msg.msg)
 
+    def on_diag(msg):
+        try:
+            mon.on_diag(json.loads(msg.data)["actuator_temp_c"])
+        except (ValueError, KeyError):
+            pass
+
     node.create_subscription(JointState, JS_TOPIC, on_js, 50)
     node.create_subscription(String, STATUS_TOPIC, on_status, 10)
     node.create_subscription(Log, "/rosout", on_log, 100)
+    node.create_subscription(String, DIAG_TOPIC, on_diag, 10)
     client = node.create_client(SetBool, ENABLE_SRV)
 
     def call(enable: bool) -> str:
@@ -278,7 +299,8 @@ def run(args) -> None:
                 printed = len(mon.drops)
                 d = mon.drops[-1]
                 print(f"  drop {printed}: {d.reason} after {d.t_enabled_sec:.2f} s "
-                      f"(torque-on total {mon.torque_on_sec:.1f} s)")
+                      f"(torque-on total {mon.torque_on_sec:.1f} s); actuator temps (C) "
+                      f"{d.temps_c}")
             action = mon.tick(now)
             if action == "enable":
                 err = call(True)
@@ -307,6 +329,7 @@ def run(args) -> None:
         print(f"\n[{args.label}] {s['torque_on_sec']} s torque-on: {s['firmware_drops']} firmware "
               f"drop(s) ({s['firmware_drops_per_min']}/min, mean {s['mean_sec_to_firmware_drop']} "
               f"s to drop), {s['watchdog_drops']} watchdog. Stopped: {s['stop_reason']}.")
+        print(f"  actuator temps (C) at start {s['temps_start_c']}, at end {s['temps_end_c']}")
         if args.log:
             new = not os.path.exists(args.log)
             with open(args.log, "a", newline="") as f:
@@ -315,7 +338,8 @@ def run(args) -> None:
                     w.writerow(["time", "label", "event", "t_enabled_sec", "reason", "detail"])
                 stamp = time.strftime("%Y-%m-%d %H:%M:%S")
                 for d in mon.drops:
-                    w.writerow([stamp, args.label, "drop", d.t_enabled_sec, d.reason, d.pose_deg])
+                    w.writerow([stamp, args.label, "drop", d.t_enabled_sec, d.reason,
+                                {"pose_deg": d.pose_deg, "temps_c": d.temps_c}])
                 w.writerow([stamp, args.label, "summary", s["torque_on_sec"], "",
                             dict(s)])
             print(f"Appended to {args.log}.")

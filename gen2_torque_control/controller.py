@@ -199,6 +199,10 @@ class ControllerConfig:
     # read the firmware's gravity-torque estimate.
     mode_check_every: int = 10
     gravity_estimate_every: int = 10
+    # Every Nth tick (100: 1 Hz), read actuator temperatures, motor currents
+    # and base voltage/current for the diagnostics topic and drop-out
+    # messages. 0: off.
+    diagnostics_every: int = 100
     # See kinova_velocity_to_deg_s. 1.0: on arm -0 the SDK's velocity already
     # matches d(position)/dt (kinova-ros's x2 made it read double, which
     # doubled springcontroller's velocity damping).
@@ -257,6 +261,8 @@ class Feedback:
     correction_nm: list[float] = field(default_factory=list)
     # The gravity correction for this pose, likewise.
     gravity_correction_nm: list[float] = field(default_factory=list)
+    # The latest diagnostics reading (a new dict object when fresh), or None.
+    diagnostics: Optional[dict] = None
 
 
 def wrap_deg(angle: float) -> float:
@@ -351,6 +357,8 @@ class Gen2Controller:
         self._consecutive_sdk_errors = 0
         self._tick = 0
         self._last_position_deg: Optional[list[float]] = None
+        self._last_diagnostics: Optional[dict] = None
+        self._diagnostics_ok = True
         # (t, pos_deg, vel_deg_s, effort_nm) for the settle check; a little
         # more than SETTLE_SEC at the control rate.
         self._recent = collections.deque(
@@ -806,6 +814,9 @@ class Gen2Controller:
                 firmware_mode = None
                 if mode is Mode.TORQUE and self._tick % self._cfg.mode_check_every == 0:
                     firmware_mode = sdk.get_trajectory_torque_mode()
+                if (self._diagnostics_ok and self._cfg.diagnostics_every > 0
+                        and self._tick % self._cfg.diagnostics_every == 0):
+                    self._read_diagnostics(sdk)
         except (KinovaSdkError, OSError) as exc:
             self._consecutive_sdk_errors += 1
             if self._consecutive_sdk_errors >= self._cfg.sdk_error_disconnect_count:
@@ -823,9 +834,13 @@ class Gen2Controller:
         if firmware_mode is not None and firmware_mode != 1:
             since = (time.perf_counter() - self._enabled_at
                      if self._enabled_at is not None else float("nan"))
+            diag = self._last_diagnostics
+            temps = (f" Last actuator temps (C): "
+                     f"{[round(t, 1) for t in diag['actuator_temp_c']]}, read "
+                     f"{time.time() - diag['time']:.1f}s before." if diag else "")
             self._force_disable(
                 f"The arm left torque mode on its own {since:.2f}s after enable "
-                f"(GetTrajectoryTorqueMode = {firmware_mode}). Kinova's documented "
+                f"(GetTrajectoryTorqueMode = {firmware_mode}).{temps} Kinova's documented "
                 "causes: measured vs computed gravity torques too different (zero the "
                 "torque sensors at candle; check gravity_payload), the torque "
                 "safety-factor velocity threshold, or the firmware's command-"
@@ -849,6 +864,7 @@ class Gen2Controller:
             enabled=enabled,
             correction_nm=self._correction_for(pos),
             gravity_correction_nm=self._gravity_correction_for(pos),
+            diagnostics=self._last_diagnostics,
         ))
 
     def _update_silent_joints(self, pos, vel, eff) -> None:
@@ -953,6 +969,20 @@ class Gen2Controller:
         if self._correction is None:
             return [0.0] * self._cfg.n_joints
         return self._correction.offsets(pos_deg, self._cfg.n_joints)
+
+    def _read_diagnostics(self, sdk) -> None:
+        """Caller holds the SDK lock. A failure turns diagnostics off for the
+        session rather than counting as a control-tick SDK error."""
+        try:
+            info = sdk.get_sensors_info()
+            info["motor_current_a"] = sdk.get_angular_current()[:self._cfg.n_joints]
+        except (KinovaSdkError, OSError, AttributeError) as exc:
+            self._diagnostics_ok = False
+            self._log.warn(f"Diagnostics unavailable ({exc}); not reading them again.")
+            return
+        info["actuator_temp_c"] = info["actuator_temp_c"][:self._cfg.n_joints]
+        info["time"] = time.time()
+        self._last_diagnostics = info
 
     def _gravity_correction_for(self, pos_deg) -> list[float]:
         if self._gravity_correction is None:

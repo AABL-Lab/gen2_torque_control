@@ -117,3 +117,15 @@ def test_clean_window_counts_all_torque_on_time():
     s = mon.summary()
     assert s["torque_on_sec"] == 120.1 and s["drops"] == 0
     assert s["firmware_drops_per_min"] == 0.0
+
+
+def test_drops_and_summary_carry_temperatures():
+    mon = dt.Monitor(duration_sec=60, settle_sec=0.1)
+    mon.on_diag([30.04, 31, 32, 33, 34, 35, 36])
+    _start(mon)
+    mon.on_diag([41, 42, 43, 44, 45, 46, 47])
+    mon.on_log(FW)
+    mon.on_status(False, 5.0)
+    assert mon.drops[-1].temps_c == [41, 42, 43, 44, 45, 46, 47]
+    s = mon.summary()
+    assert s["temps_start_c"][0] == 30.0 and s["temps_end_c"][0] == 41

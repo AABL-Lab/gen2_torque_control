@@ -106,6 +106,14 @@ class AngularPosition(ctypes.Structure):
     _fields_ = [("Actuators", AngularInfo), ("Fingers", FingersPosition)]
 
 
+class SensorsInfo(ctypes.Structure):
+    """KinovaTypes.h SensorsInfo: 15 floats."""
+    _fields_ = ([(n, ctypes.c_float) for n in (
+        "Voltage", "Current", "AccelerationX", "AccelerationY", "AccelerationZ")]
+        + [(f"ActuatorTemp{i}", ctypes.c_float) for i in range(1, 8)]
+        + [(f"FingerTemp{i}", ctypes.c_float) for i in range(1, 4)])
+
+
 class Limitation(ctypes.Structure):
     _fields_ = [(n, ctypes.c_float) for n in (
         "speedParameter1", "speedParameter2", "speedParameter3",
@@ -266,6 +274,8 @@ _SIGNATURES: dict[str, list] = {
     "GetAngularVelocity": [_P(AngularPosition)],
     "GetAngularForce": [_P(AngularPosition)],
     "GetAngularForceGravityFree": [_P(AngularPosition)],
+    "GetAngularCurrent": [_P(AngularPosition)],
+    "GetSensorsInfo": [_P(SensorsInfo)],
     "SendAdvanceTrajectory": [TrajectoryPoint],
     "EraseAllTrajectories": [],
     "GetGlobalTrajectoryInfo": [_P(TrajectoryFIFO)],
@@ -559,6 +569,23 @@ class KinovaSdk:
 
     def get_angular_force_gravity_free(self) -> list[float]:
         return self._angular("GetAngularForceGravityFree")
+
+    def get_angular_current(self) -> list[float]:
+        """Motor current per actuator, A."""
+        return self._angular("GetAngularCurrent")
+
+    def get_sensors_info(self) -> dict:
+        """Base voltage (V) and current (A), base accelerations (g), actuator
+        and finger temperatures (deg C)."""
+        info = SensorsInfo()
+        self._call("GetSensorsInfo", ctypes.byref(info))
+        return {
+            "voltage_v": info.Voltage,
+            "current_a": info.Current,
+            "accel": [info.AccelerationX, info.AccelerationY, info.AccelerationZ],
+            "actuator_temp_c": [getattr(info, f"ActuatorTemp{i}") for i in range(1, 8)],
+            "finger_temp_c": [getattr(info, f"FingerTemp{i}") for i in range(1, 4)],
+        }
 
     # ── High-level position moves ─────────────────────────────────────────────
 
