@@ -1,8 +1,6 @@
 # gen2_torque_control
 
-ROS 2 joint-torque bridge for the Kinova Gen2 JACO (`j2s7s300`, USB),
-so springcontroller's virtual springs can drive it the same way they drive
-the Gen3 through `gen3_torque_control`.
+ROS 2 joint-torque bridge for the Kinova Gen2 JACO (`j2s7s300`, USB)
 
 - Talks to Kinova's prebuilt USB SDK (`USBCommandLayerUbuntu.so`) directly via
   ctypes. kinova-ros is ROS 1, so it isn't used at runtime.
@@ -12,10 +10,10 @@ the Gen3 through `gen3_torque_control`.
   - The launch file also puts that directory on `LD_LIBRARY_PATH`, which the SDK needs from process start.
   - A bare `ros2 run` doesn't, and the node warns if it's missing.
 - **Low-level torque mode only**: `SwitchTrajectoryTorque(TORQUE)` +
-  `SendAngularTorqueCommand` at 100 Hz. Never `StartForceControl`, which is an
-  admittance controller wrapped around the position controller.
+  `SendAngularTorqueCommand` at 100 Hz. This is different from `StartForceControl`, which is an
+  admittance controller wrapped around the position controller, and is not implemented here.
 - **Gravity compensation is done by the arm's firmware.** A zero command
-  holds the arm. Run `virtual_spring_node` with `add_gravity_compensation:=false`.
+  holds the arm. To use with springcontroller, run with `add_gravity_compensation:=false`.
 - The gripper (Robotiq 2F-85 on a custom adaptor) is driven over its own
   RS-485 link (FTDI USB-RS485 cable), not the Kinova SDK -- see
   [Gripper](#gripper).
@@ -44,12 +42,9 @@ the Gen3 through `gen3_torque_control`.
 - `gravity_payload` `[mass_kg, com_x, com_y, com_z]`
   - Default `[0.55, 0, 0, 0]`, tuned by feel on arm -0 with the adaptor + Robotiq 2F-85: 0 kg sags, 0.75 kg and above float back to candle, 0.5 kg felt near neutral without springs, 0.55 kg best with springs on.
   - It's less than the real end-effector mass (about 0.93 kg) because the firmware's built-in model already includes some end-effector mass.
-  - A wrong payload also makes Kinova's protection freeze the arm on light presses (it seems to compare measured with expected torque). At 0.5 kg, firm, fast hand-guiding didn't trip it.
-  - **Weigh the real adaptor + gripper and tune this.**
 - `gravity_type`: `unchanged` (default), `optimal` or `manual`.
   - `unchanged` sets only the payload and never overwrites the robot's stored gravity model.
   - `optimal` and `manual` need `gravity_params`, and are for experiments only.
-  - Don't reuse poli2's `com_parameters`.
 - `torque_control_type`: `firmware_default` (default), `direct`, `impedance_angular` or `impedance_cartesian`.
   - `firmware_default` never calls `SetTorqueControlType`, matching kinova-ros's known-working torque path.
 - `torque_inactivity_type`: what the firmware does if commands stop for 250 ms.
@@ -66,19 +61,17 @@ the Gen3 through `gen3_torque_control`.
   - **Trade-off:** its torque is still commanded while its state is unknown. Meant for the arm's current generic mode, where joint 7 isn't reported.
 - `velocity_scale`: 1.0.
   - kinova-ros doubles the SDK's velocity ("firmware velocities read at half speed").
-  - On arm -0 the raw value already matches d(position)/dt: the doubled value read exactly 2× in recorded bags. So no doubling.
-  - **Unverified on this arm.**
 
 ## Setup
 
 1. USB permissions (one-time):
    ```
-   sudo cp ~/sandbox/src/gen2_torque_control/udev/10-kinova-arm.rules /etc/udev/rules.d/
+   sudo cp ~/$YOURWORKSPACE/src/gen2_torque_control/udev/10-kinova-arm.rules /etc/udev/rules.d/
    sudo udevadm control --reload-rules && sudo udevadm trigger
    ```
    Then unplug/replug the arm's USB. For the gripper's RS-485 cable, also:
    ```
-   sudo cp ~/sandbox/src/gen2_torque_control/udev/11-robotiq-2f85.rules /etc/udev/rules.d/
+   sudo cp ~/$YOURWORKSPACE/src/gen2_torque_control/udev/11-robotiq-2f85.rules /etc/udev/rules.d/
    sudo udevadm control --reload-rules && sudo udevadm trigger
    ```
    That creates `/dev/robotiq_2f85` (group `plugdev`). The rule is keyed to
@@ -154,7 +147,7 @@ RS-485 cable, so it works whether or not torque control is on.
   `ros2 topic list`, try `ros2 daemon stop` and list again.
 - A hum while holding an object is normal: the gripper keeps regulating
   grip force (`gripper_status` shows `object (closing)` and a small
-  `current`). A lower `gripper_force` is quieter but grips less firmly.
+  `current`). 
 - Use the launch file, not `ros2 run`: only the launch file puts the Kinova
   SDK directory on `LD_LIBRARY_PATH`, and without it the arm fails to connect
   (InitAPI 2002).
