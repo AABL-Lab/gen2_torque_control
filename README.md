@@ -51,6 +51,9 @@ ROS 2 joint-torque bridge for the Kinova Gen2 JACO (`j2s7s300`, USB)
   - `-1` (default): don't set it; Jaco2's own default is zero torque, i.e. a gravity-compensated hold.
   - `0`: fall back to position mode. `1`: zero torque.
 - `torque_mode_confirm_sec`: 2.0. How long enable waits for the arm to report torque mode before giving up.
+- `enable_mismatch_limit_nm`: 2.0. Enable is refused if any joint's torque sensor is further than this from the firmware's gravity estimate, averaged over 5 reads after the payload is set. `0` turns the check off.
+  - The firmware itself rejects torque mode at about 2 N·m and drops back out within 0.1 s. In arm -0's bags, 38 of 98 drop-outs were this, almost all on joint 4 near its sensor-ripple troughs (about 60/150/240/330°; 326–327° most often, next to the 330° limit).
+  - The refusal names the joint; move it 10–20° and enable again. Every `ENABLED` line logs the largest mismatch, to refine the limit.
 - `torque_safety_factor` (0..1): a velocity threshold above which the firmware drops back to position mode itself.
   - The node notices, and publishes `DISABLED`.
 - `torque_limit_nm`: `[40, 80, 40, 40, 20, 20, 20]` (URDF effort limits).
@@ -177,6 +180,8 @@ The bridge needs the controller in its 7-DOF spherical configuration. The connec
 Kinova's GUI tool (firmware updates, arm type, factory reset) only supports Ubuntu 14.04/16.04. `tools/devcenter_docker/` runs it in an Ubuntu 16.04 container with the arm's USB and your display passed through; see its README.
 
 ## If enable fails
+
+If the refusal says the torque sensor is off from the gravity estimate, see `enable_mismatch_limit_nm` above: move the named joint and try again. The steps below are for an arm that never reaches torque mode at all.
 
 `tools/torque_switch_probe.py` runs the position → torque switch four ways and reports which ones the arm accepts:
 

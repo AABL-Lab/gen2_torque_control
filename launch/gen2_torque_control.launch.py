@@ -30,6 +30,8 @@ def _bridge_node(context, *args, **kwargs):
                 LaunchConfiguration("gravity_correction_scale").perform(context)),
             "ignore_silent_joints": LaunchConfiguration("ignore_silent_joints"),
             "torque_robot_protection": LaunchConfiguration("torque_robot_protection"),
+            "enable_mismatch_limit_nm": float(
+                LaunchConfiguration("enable_mismatch_limit_nm").perform(context)),
             "gripper_port": LaunchConfiguration("gripper_port"),
             # int(): the node declares these as integers, and a launch
             # argument is always a string.
@@ -83,6 +85,11 @@ def generate_launch_description():
             description="SetTorqueRobotProtection level applied on enable; -1 = don't set "
                         "(firmware's own). Choose with torque_switch_probe.py "
                         "--robot-protection."),
+        DeclareLaunchArgument(
+            "enable_mismatch_limit_nm", default_value="2.0",
+            description="Refuse torque enable if any joint's torque sensor is further than "
+                        "this (N*m) from the firmware's gravity estimate -- the firmware "
+                        "itself drops out of torque mode at about 2 N*m. 0 = no check."),
         DeclareLaunchArgument(
             "gripper_port", default_value="/dev/robotiq_2f85",
             description="Serial port of the Robotiq 2F-85's RS-485 adapter "

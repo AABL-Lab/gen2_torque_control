@@ -136,6 +136,25 @@ TORQUE_CONTROL_TYPES = {
 }
 GRAVITY_TYPES = ("unchanged", "optimal", "manual")
 MAX_CORRECTION_SCALE = 1.5
+ENABLE_MISMATCH_SAMPLES = 5
+# Arm -0's joint 4 sensor ripple (90 deg period) is most negative near these.
+J4_RIPPLE_TROUGHS_DEG = (60, 150, 240, 330)
+
+
+def enable_mismatch_message(mismatch_nm: Sequence[float], limit_nm: float) -> str:
+    """Why enable was refused: joints whose sensor reads more than limit_nm
+    away from the firmware's gravity estimate."""
+    bad = [(j + 1, m) for j, m in enumerate(mismatch_nm) if abs(m) > limit_nm]
+    listed = ", ".join(f"joint {j} {m:+.2f} N*m" for j, m in bad)
+    hint = ""
+    if any(j == 4 for j, _ in bad):
+        hint = (" Joint 4's sensor ripple is worst near "
+                f"{'/'.join(str(a) for a in J4_RIPPLE_TROUGHS_DEG)} deg.")
+    return (f"Not enabling: torque sensor vs the firmware's gravity estimate is off by "
+            f"more than {limit_nm:.1f} N*m ({listed}). The firmware rejects torque mode "
+            "at about 2 N*m and drops straight back out. Move that joint 10-20 deg (or "
+            "check the arm isn't touching anything, and re-zero at candle if it's off "
+            f"everywhere), then enable again.{hint}")
 
 
 class Mode(enum.Enum):
@@ -217,6 +236,12 @@ class ControllerConfig:
     # command in torque mode (gravity_correction.py). "": none.
     gravity_correction_file: str = ""
     gravity_correction_scale: float = 1.0
+    # Refuse to enable when any joint's torque sensor differs from the
+    # firmware's gravity estimate by more than this (N*m), averaged over a few
+    # reads just before switching. The firmware itself rejects torque mode at
+    # about 2 N*m (it switches back within ~0.1 s); on arm -0 that's mostly
+    # joint 4 near its sensor-ripple troughs (~60/150/240/330 deg). 0: no check.
+    enable_mismatch_limit_nm: float = 2.0
 
     def validate(self) -> None:
         if len(self.torque_limit_nm) != self.n_joints:
@@ -246,6 +271,9 @@ class ControllerConfig:
         if not 0.0 <= self.gravity_correction_scale <= MAX_CORRECTION_SCALE:
             raise ValueError(
                 f"gravity_correction_scale must be in [0, {MAX_CORRECTION_SCALE}].")
+        if not (math.isfinite(self.enable_mismatch_limit_nm)
+                and self.enable_mismatch_limit_nm >= 0.0):
+            raise ValueError("enable_mismatch_limit_nm must be >= 0 (0 = no check).")
 
 
 @dataclass
@@ -710,6 +738,10 @@ class Gen2Controller:
                 gravity_type=cfg.gravity_type,
                 gravity_params=cfg.gravity_params,
             ))
+            mismatch = self._enable_mismatch(sdk)
+            worst = max(range(cfg.n_joints), key=lambda j: abs(mismatch[j]))
+            if 0.0 < cfg.enable_mismatch_limit_nm < abs(mismatch[worst]):
+                return False, enable_mismatch_message(mismatch, cfg.enable_mismatch_limit_nm)
             result = switch_and_confirm(sdk, cfg.n_joints, cfg.torque_mode_confirm_sec)
             if not result.ok:
                 sdk.switch_trajectory_torque(False)
@@ -725,6 +757,8 @@ class Gen2Controller:
                           f"{'' if self._correction else ' (none)'}, gravity correction "
                           f"x{cfg.gravity_correction_scale:g}"
                           f"{'' if self._gravity_correction else ' (none)'}, "
+                          f"sensor vs gravity estimate at enable: largest "
+                          f"{abs(mismatch[worst]):.2f} N*m on joint {worst + 1}; "
                           f"confirmed after {result.waited_sec:.2f}s).")
         except Exception as exc:
             try:
@@ -734,6 +768,19 @@ class Gen2Controller:
             return False, f"Enable failed: {type(exc).__name__}: {exc}"
         finally:
             self._sdk_lock.release()
+
+    def _enable_mismatch(self, sdk) -> list[float]:
+        """Mean (sensor torque - firmware gravity estimate) per joint over a few
+        reads, taken after the payload is set. Joints in ignore_silent_joints
+        read 0."""
+        n = self._cfg.n_joints
+        acc = [0.0] * n
+        for _ in range(ENABLE_MISMATCH_SAMPLES):
+            eff = sdk.get_angular_force()[:n]
+            est = sdk.get_angular_torque_gravity_estimation()[:n]
+            acc = [a + e - g for a, e, g in zip(acc, eff, est)]
+        return [0.0 if j in self._cfg.ignore_silent_joints else a / ENABLE_MISMATCH_SAMPLES
+                for j, a in enumerate(acc)]
 
     def _restore_position_mode(self) -> None:
         """Best-effort, bounded: the disable/shutdown/fault path must never hang."""

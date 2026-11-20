@@ -345,3 +345,34 @@ def test_joint_going_silent_while_enabled_disables():
         ctrl.set_torque_command([0.0] * 7)
         ctrl.step()
     assert not ctrl.enabled and status[-1] is False
+
+
+def test_enable_refused_on_sensor_vs_gravity_mismatch():
+    ctrl, sdk, status, _, _ = make()
+    sdk.gravity = [0.0, 5.0, 1.0, -3.0, 0.0, 0.0, 0.0]
+    sdk.force = [0.1, 5.3, 1.2, -0.8, 0.0, 0.0, 0.0]     # joint 4 off by +2.2 N*m
+    ok, msg = ctrl.enable()
+    assert not ok and not ctrl.enabled
+    assert "joint 4 +2.20 N*m" in msg and "joint 2" not in msg
+    assert "330 deg" in msg                                 # joint 4 ripple hint
+    assert "switch_trajectory_torque(True)" not in sdk.calls
+    assert "set_gravity_payload" in sdk.calls               # read after the payload is set
+    sdk.force[3] = -1.5                                     # 1.5 N*m: under the limit
+    ok, msg = ctrl.enable()
+    assert ok, msg
+    assert "largest 1.50 N*m on joint 4" in msg
+
+
+def test_enable_mismatch_check_off_and_ignored_joints():
+    ctrl, sdk, _, _, _ = make(enable_mismatch_limit_nm=0.0)
+    sdk.force = [0.0, 0.0, 0.0, 9.0, 0.0, 0.0, 0.0]
+    assert ctrl.enable()[0]
+    ctrl, sdk, _, _, _ = make(ignore_silent_joints=[6])
+    sdk.force = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 9.0]
+    assert ctrl.enable()[0]
+    sdk.force = [0.0, 0.0, -2.5, 0.0, 0.0, 0.0, 0.0]
+    ctrl.disable()
+    ok, msg = ctrl.enable()
+    assert not ok and "joint 3 -2.50" in msg and "330 deg" not in msg
+    with pytest.raises(ValueError):
+        ControllerConfig(enable_mismatch_limit_nm=-1.0).validate()
