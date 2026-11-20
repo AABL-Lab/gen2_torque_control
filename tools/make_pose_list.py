@@ -22,7 +22,7 @@ poses (joints 2-6), and the estimated run time.
 Usage:
     python3 make_pose_list.py OUT.csv [--n 36] [--seed 1] [--j1 156]
         [--holdout-every 4] [--min-height 0.10] [--min-base-radius 0.15]
-        [--min-self-clearance 0.15]
+        [--min-self-clearance 0.15] [--range J LO HI ...]
 """
 
 import argparse
@@ -37,7 +37,7 @@ import joint_sweep as js  # noqa: E402
 
 CANDLE = [180.0] * 7
 # Sampling ranges (deg, Kinova convention). Joint 4 stays inside the arm -0
-# ripple table's 60..300 so every pose is correctable.
+# ripple table (60..325 since 2026-11-20) so every pose is correctable.
 RANGES = {1: (0, 360), 2: (100, 260), 3: (0, 360), 4: (65, 295),
           5: (0, 360), 6: (75, 285), 7: (0, 360)}
 SPEED_DEG_S = (10.0, 20.0)   # bridge move_speed_deg_s: joints 1-3, joints 4-7
@@ -59,10 +59,34 @@ def clear(model, a, b, args) -> bool:
     return not problems
 
 
-def sample_pose(rng, j1):
-    p = [rng.uniform(*RANGES[i]) for i in range(1, 8)]
+def sample_pose(rng, j1, ranges=None):
+    """ranges: {joint: [(lo, hi), ...]} -- a joint with several intervals is
+    sampled uniformly over their union. Defaults to RANGES."""
+    ranges = ranges or {j: [r] for j, r in RANGES.items()}
+    p = []
+    for i in range(1, 8):
+        iv = ranges[i]
+        x = rng.uniform(0.0, sum(hi - lo for lo, hi in iv))
+        for lo, hi in iv:
+            if x <= hi - lo:
+                p.append(lo + x)
+                break
+            x -= hi - lo
     p[0] = j1
     return [round(x, 1) for x in p]
+
+
+def parse_ranges(specs):
+    """--range J LO HI (repeatable; repeating a joint gives a union) over RANGES."""
+    ranges = {j: [r] for j, r in RANGES.items()}
+    given = {}
+    for j, lo, hi in specs:
+        j = int(j)
+        if not 2 <= j <= 7 or not lo < hi:
+            sys.exit(f"--range {j} {lo} {hi}: joint must be 2..7 and LO < HI.")
+        given.setdefault(j, []).append((lo, hi))
+    ranges.update(given)
+    return ranges
 
 
 def generate(model, args):
@@ -71,7 +95,7 @@ def generate(model, args):
     tries = 0
     while len(pool) < args.n and tries < 200 * args.n:
         tries += 1
-        p = sample_pose(rng, args.j1)
+        p = sample_pose(rng, args.j1, args.ranges)
         if clear(model, None, p, args):
             pool.append(p)
     if len(pool) < args.n:
@@ -131,8 +155,14 @@ def main():
     ap.add_argument("--min-base-radius", type=float, default=0.15)
     ap.add_argument("--min-self-clearance", type=float, default=0.15)
     ap.add_argument("--settle-sec", type=float, default=3.0, help="for the time estimate")
+    ap.add_argument("--range", type=float, nargs=3, action="append", default=[],
+                    metavar=("J", "LO", "HI"),
+                    help="sample joint J (2..7) in LO..HI deg instead of the default; repeat "
+                         "a joint for a union of intervals, e.g. to target a region the "
+                         "first list missed")
     ap.add_argument("--urdf", default=js.DEFAULT_URDF)
     args = ap.parse_args()
+    args.ranges = parse_ranges(args.range)
 
     model = js.load_model(args.urdf)
     labeled = generate(model, args)
@@ -145,8 +175,9 @@ def main():
     secs = sum(move_sec(a, b) + args.settle_sec + 1.0
                for (_, a), (_, b) in zip(labeled, labeled[1:]))
     with open(args.out, "w") as f:
+        rng_txt = "".join(f" --range {int(j)} {lo:g} {hi:g}" for j, lo, hi in args.range)
         f.write(f"# Poses for joint_sweep.py --poses; make_pose_list.py --n {args.n} "
-                f"--seed {args.seed} --j1 {args.j1}\n")
+                f"--seed {args.seed} --j1 {args.j1}{rng_txt}\n")
         f.write(f"# Lowest point on the path {low:.3f} m ({where}); gravity regressor rank "
                 f"{rank}, condition {cond:.0f} over the fit poses.\n")
         f.write("label," + ",".join(f"q{i}_deg" for i in range(1, 8)) + "\n")
