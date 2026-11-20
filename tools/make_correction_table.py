@@ -61,6 +61,28 @@ def build(rows, joint):
     return sorted(out)
 
 
+def base_pose(meta):
+    """The '# payload_assumed ... base_deg ...' header's base_deg values."""
+    return meta[meta.index("base_deg") + 1:] if "base_deg" in meta else None
+
+
+def merge(joint, sweeps):
+    """One table from one or more sweeps of `joint` (path, meta, rows).
+    Sweeps of the same joint must share a base pose; prints how far apart
+    they are at the targets they share."""
+    if len({tuple(base_pose(m) or ()) for _, m, _ in sweeps}) > 1:
+        sys.exit(f"Sweeps of joint {joint} use different base poses: "
+                 + "; ".join(f"{os.path.basename(p)} {base_pose(m)}" for p, m, _ in sweeps))
+    if len(sweeps) > 1:
+        per = [{round(a): o for a, o, _, _ in build(rows, joint)} for _, _, rows in sweeps]
+        shared = sorted(set(per[0]).intersection(*per[1:]))
+        for a in shared:
+            offs = [t[a] for t in per]
+            print(f"Joint {joint} at {a} deg in every sweep: offsets "
+                  f"{', '.join(f'{o:+.3f}' for o in offs)} (spread {max(offs) - min(offs):.3f})")
+    return build([r for _, _, rows in sweeps for r in rows], joint)
+
+
 def main():
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -70,30 +92,33 @@ def main():
                     help="1-based joint (default: the one the sweep moved)")
     ap.add_argument("--note", default="", help="extra comment line for the file header")
     ap.add_argument("--also", action="append", default=[], metavar="SWEEP",
-                    help="another sweep (a different joint) to include; repeatable")
+                    help="another sweep to include; repeatable. A second sweep of the same "
+                         "joint (e.g. extending its range) must use the same base pose; "
+                         "where the two overlap their stops are averaged")
     args = ap.parse_args()
 
     if args.joint and args.also:
-        sys.exit("--joint applies to a single sweep; drop it with --also.")
-    tables = []
+        print(f"--joint {args.joint} applies to every sweep given.")
+    by_joint = {}
     for path in [args.sweep] + args.also:
         meta, rows = read_sweep(path)
         joint = args.joint or swept_joint(rows)
-        if joint in [j for j, *_ in tables]:
-            sys.exit(f"Two sweeps of joint {joint}.")
         bad = [r for r in rows if r.get("move_status") != "SUCCEEDED" or r.get("still") != "1"]
         if bad:
             print(f"Note: {path}: {len(bad)} stop(s) weren't a clean SUCCEEDED/still -- "
                   "included anyway.")
-        table = build(rows, joint)
-        tables.append((joint, path, meta, table))
+        by_joint.setdefault(joint, []).append((path, meta, rows))
+    tables = []
+    for joint, sweeps in by_joint.items():
+        tables.append((joint, ", ".join(os.path.basename(p) for p, _, _ in sweeps),
+                       sweeps[0][1], merge(joint, sweeps)))
     with open(args.out, "w", newline="") as f:
         f.write("# Torque correction table for gen2_torque_control (torque_correction.py).\n")
         f.write("# Added to the joint's torque command in torque mode.\n")
         f.write("# offset = mean(measured - firmware gravity estimate) per sweep stop.\n")
         for joint, path, meta, table in tables:
             worst = max(s for *_, s in table)
-            f.write(f"# Joint {joint}: {os.path.basename(path)} ({' '.join(meta)}); largest "
+            f.write(f"# Joint {joint}: {path} ({' '.join(meta)}); largest "
                     f"up/down spread {worst:.3f} N*m.\n")
         f.write(f"# Built {datetime.date.today().isoformat()}.\n")
         if args.note:

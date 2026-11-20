@@ -1,11 +1,11 @@
 # Torque correction table for gen2_torque_control (torque_correction.py).
 # Added to the joint's torque command in torque mode.
 # offset = mean(measured - firmware gravity estimate) per sweep stop.
-# Joint 4: j4_sweep_flat.csv (# payload_assumed 0.56 0.0 0.0 -0.159 base_deg 156.0 86.0 90.0 140.0 127.0 97.0 147.0); largest up/down spread 0.155 N*m.
+# Joint 4: j4_sweep_flat.csv, j4_sweep_flat_high.csv (# payload_assumed 0.56 0.0 0.0 -0.159 base_deg 156.0 86.0 90.0 140.0 127.0 97.0 147.0); largest up/down spread 0.155 N*m.
 # Joint 3: j3_sweep_candle.csv (# payload_assumed 0.56 0.0 0.0 -0.159 base_deg 156.0 180.0 180.0 180.0 180.0 180.0 180.0); largest up/down spread 0.068 N*m.
 # Joint 1: j1_sweep_candle.csv (# payload_assumed 0.56 0.0 0.0 -0.159 base_deg 156.0 180.0 180.0 180.0 180.0 180.0 180.0); largest up/down spread 0.107 N*m.
-# Built 2026-11-12.
-# Arm -0. Joint 4: joint 4's axis vertical (156 86 90 x 127 97 147 deg); load-independent, checked against j4_sweep_loaded.csv. Joints 1 and 3: at candle (axis vertical, no gravity load). Joints 3 and 4 validated on the gravity_s1 pose list; joint 1 (fixed there) checked by its up/down repeatability only.
+# Built 2026-11-20.
+# Arm -0. Joint 4: joint 4's axis vertical (156 86 90 x 127 97 147 deg); load-independent, checked against j4_sweep_loaded.csv. Joints 1 and 3: at candle (axis vertical, no gravity load). Joints 3 and 4 validated on the gravity_s1 pose list; joint 1 (fixed there) checked by its up/down repeatability only. Joint 4 extended to 325 deg with j4_sweep_flat_high.csv (2026-11-20), same base pose; it creeps to ~327 in torque mode without it.
 joint,angle_deg,offset_nm
 1,0.12,-0.064
 1,10.02,-0.215
@@ -102,5 +102,11 @@ joint,angle_deg,offset_nm
 4,259.99,-0.326
 4,270.00,-0.307
 4,279.99,-0.592
-4,289.99,-0.485
-4,299.89,-0.181
+4,290.04,-0.501
+4,294.98,-0.341
+4,299.93,-0.216
+4,304.99,-0.309
+4,309.98,-0.585
+4,314.96,-1.083
+4,319.99,-1.564
+4,324.86,-1.865

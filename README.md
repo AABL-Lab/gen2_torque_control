@@ -272,7 +272,7 @@ The bridge can add a per-joint, angle-indexed offset to the command in torque mo
 
 - `torque_correction_file`: a path, or a file name in this package's `config/`. `''` (the default) means no correction.
   - `config/ripple_arm0.csv` holds arm -0's tables:
-    - joint 4 covers 60–300° (swept with its axis vertical) and fades to zero within 10° outside that range;
+    - joint 4 covers 60–325° (swept with its axis vertical; 300–325° added 2026-11-20 after joint 4 was found creeping to ~327° in torque mode) and fades to zero within 10° outside that range;
     - joint 3 covers the full turn (swept at candle, where its axis is vertical) and wraps from 350° back to 0°;
     - joint 1 likewise covers the full turn at candle. Its ripple is smaller (−0.56..+0.41 N·m) and less regular.
   - On the `gravity_s1` pose list's held-out poses, the tables bring the error on joints 3 and 4 down to about 0.2 N·m.
@@ -287,8 +287,9 @@ ros2 launch gen2_torque_control gen2_torque_control.launch.py \
 
 To build a table from a sweep:
 ```
-python3 tools/make_correction_table.py j4_sweep_flat.csv config/ripple_arm0.csv --also j3_sweep_candle.csv --note "..."
+python3 tools/make_correction_table.py j4_sweep_flat.csv config/ripple_arm0.csv --also j4_sweep_flat_high.csv --also j3_sweep_candle.csv --also j1_sweep_candle.csv --note "..."
 ```
+A second sweep of the same joint (here `j4_sweep_flat_high.csv`, 290–325°) extends its range. It must use the same base pose, and where two sweeps share a stop the tool prints both offsets and averages them.
 Sweep where the joint carries little gravity load, so the table holds the sensor error rather than a gravity-model error. For joint 4 that's `joint_sweep.py`'s default pose. For the continuous joints (1, 3, 5, 7) it's candle, where their axes are vertical. Rebuild the package after changing `config/`, since tables are installed into the package's share directory.
 
 ## Gravity correction (no firmware changes)
