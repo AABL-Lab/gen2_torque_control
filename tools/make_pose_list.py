@@ -95,7 +95,7 @@ def generate(model, args):
     tries = 0
     while len(pool) < args.n and tries < 200 * args.n:
         tries += 1
-        p = sample_pose(rng, args.j1, args.ranges)
+        p = sample_pose(rng, args.j1, getattr(args, "ranges", None))
         if clear(model, None, p, args):
             pool.append(p)
     if len(pool) < args.n:
@@ -175,7 +175,7 @@ def main():
     secs = sum(move_sec(a, b) + args.settle_sec + 1.0
                for (_, a), (_, b) in zip(labeled, labeled[1:]))
     with open(args.out, "w") as f:
-        rng_txt = "".join(f" --range {int(j)} {lo:g} {hi:g}" for j, lo, hi in args.range)
+        rng_txt = "".join(f" --range {int(j)} {lo:g} {hi:g}" for j, lo, hi in getattr(args, "range", []))
         f.write(f"# Poses for joint_sweep.py --poses; make_pose_list.py --n {args.n} "
                 f"--seed {args.seed} --j1 {args.j1}{rng_txt}\n")
         f.write(f"# Lowest point on the path {low:.3f} m ({where}); gravity regressor rank "
