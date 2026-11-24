@@ -1,5 +1,6 @@
 """Gen2Controller state machine / safety tests against a fake SDK (no ROS, no arm)."""
 
+import inspect
 import time
 
 import pytest
@@ -12,12 +13,24 @@ from gen2_torque_control.controller import (
 
 
 class ListLog:
+    """Records log lines. Like rclpy's logger, raises if one call site logs at
+    different severities (rclpy: 'Logger severity cannot be changed between
+    calls.' -- it crashed the node on 2026-11-24)."""
+
     def __init__(self):
         self.lines = []
+        self._site_level = {}
 
-    def info(self, m): self.lines.append(("info", m))
-    def warn(self, m): self.lines.append(("warn", m))
-    def error(self, m): self.lines.append(("error", m))
+    def _log(self, level, m):
+        caller = inspect.stack()[2]
+        site = (caller.filename, caller.lineno)
+        if self._site_level.setdefault(site, level) != level:
+            raise ValueError("Logger severity cannot be changed between calls.")
+        self.lines.append((level, m))
+
+    def info(self, m): self._log("info", m)
+    def warn(self, m): self._log("warn", m)
+    def error(self, m): self._log("error", m)
 
 
 def make(**cfg):
