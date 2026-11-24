@@ -89,6 +89,7 @@ class Gen2TorqueControlNode(Node):
         self.declare_parameter("torque_robot_protection", _DEFAULTS.torque_robot_protection)
         self.declare_parameter("torque_mode_confirm_sec", _DEFAULTS.torque_mode_confirm_sec)
         self.declare_parameter("enable_mismatch_limit_nm", _DEFAULTS.enable_mismatch_limit_nm)
+        self.declare_parameter("zero_temp_warn_c", _DEFAULTS.zero_temp_warn_c)
         self.declare_parameter("gravity_type", _DEFAULTS.gravity_type)
         # Empty double arrays can't be declared from a default; use a
         # one-element placeholder and treat [0.0] as "none".
@@ -136,6 +137,7 @@ class Gen2TorqueControlNode(Node):
             torque_robot_protection=p("torque_robot_protection"),
             torque_mode_confirm_sec=p("torque_mode_confirm_sec"),
             enable_mismatch_limit_nm=float(p("enable_mismatch_limit_nm")),
+            zero_temp_warn_c=float(p("zero_temp_warn_c")),
             gravity_type=p("gravity_type"),
             gravity_params=gravity_params,
             gravity_payload=list(p("gravity_payload")),

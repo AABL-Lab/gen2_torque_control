@@ -70,3 +70,48 @@ def test_off_when_zero():
     for _ in range(300):
         ctrl.step()
     assert "get_sensors_info" not in sdk.calls
+
+
+def _zero_at_candle(ctrl, sdk):
+    import time as _t
+    sdk.position = [180.0] * 7
+    ctrl.step()
+    now = _t.perf_counter()
+    ctrl._recent.clear()
+    for k in range(120):
+        ctrl._recent.append((now - 1.2 + k * 0.01, [180.0] * 7, [0.0] * 7, [0.0] * 7))
+    return ctrl.zero_torque_sensors()
+
+
+def test_zero_records_temps_and_warns_on_drift():
+    ctrl, sdk, fb, log = _make(diagnostics_every=1)
+    sdk.temps = [30.0, 25.0, 28.0, 28.0, 30.0, 30.0, 30.0]
+    ok, msg = _zero_at_candle(ctrl, sdk)
+    assert ok and "zeroed at actuator temps (C) [30.0, 25.0" in msg
+    sdk.temps[1] = 34.0                                  # +9 C: under the 10 C limit
+    ctrl.step()
+    assert ctrl.zero_temp_drift() is None
+    assert fb[-1].diagnostics["zero_temp_c"][1] == 25.0
+    sdk.temps[1] = 37.0                                  # +12 C
+    ctrl.step()
+    assert ctrl.zero_temp_drift()[:1] == (2,)
+    warns = [m for lvl, m in log.lines if lvl == "warn" and "zeroed" in m]
+    assert len(warns) == 1 and "Joint 2 is +12 C" in warns[0] and "25 -> 37" in warns[0]
+    ctrl.step()                                          # throttled: no second warning
+    assert len([m for lvl, m in log.lines if lvl == "warn" and "zeroed" in m]) == 1
+    ok, msg = ctrl.enable()
+    assert ok and "Joint 2 is +12 C" in msg
+    ctrl.disable()
+    ok, _ = _zero_at_candle(ctrl, sdk)                   # re-zero clears it
+    assert ok and ctrl.zero_temp_drift() is None
+
+
+def test_zero_without_temps_or_warning_off():
+    ctrl, sdk, _, _ = _make(diagnostics_every=0)         # no diagnostics read
+    ok, msg = _zero_at_candle(ctrl, sdk)
+    assert ok and "temperatures unknown" in msg and ctrl.zero_temp_drift() is None
+    ctrl, sdk, _, _ = _make(diagnostics_every=1, zero_temp_warn_c=0.0)
+    _zero_at_candle(ctrl, sdk)
+    sdk.temps = [60.0] * 7
+    ctrl.step()
+    assert ctrl.zero_temp_drift() is None

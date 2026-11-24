@@ -141,6 +141,16 @@ ENABLE_MISMATCH_SAMPLES = 5
 J4_RIPPLE_TROUGHS_DEG = (60, 150, 240, 330)
 
 
+ZERO_TEMP_MAX_AGE_SEC = 5.0          # diagnostics older than this don't count at zeroing
+ZERO_TEMP_WARN_INTERVAL_SEC = 60.0
+
+
+def zero_temp_drift_message(joint: int, t0: float, t: float, d: float) -> str:
+    return (f"Joint {joint} is {d:+.0f} C from its temperature when the torque sensors were "
+            f"zeroed ({t0:.0f} -> {t:.0f} C); its sensor reads off under load as it heats, "
+            "so the arm may drift in torque mode. Re-zero at candle when convenient.")
+
+
 def enable_mismatch_message(mismatch_nm: Sequence[float], limit_nm: float) -> str:
     """Why enable was refused: joints whose sensor reads more than limit_nm
     away from the firmware's gravity estimate."""
@@ -242,6 +252,11 @@ class ControllerConfig:
     # about 2 N*m (it switches back within ~0.1 s); on arm -0 that's mostly
     # joint 4 near its sensor-ripple troughs (~60/150/240/330 deg). 0: no check.
     enable_mismatch_limit_nm: float = 2.0
+    # Warn when a joint's actuator temperature has moved more than this (C)
+    # since zero_torque_sensors ran. Arm -0's joint 2 sensor drifts with heat
+    # (2026-11-24: ~0.011 N*m/C at no load, ~0.022 at 24 N*m), and an error
+    # over ~0.3 N*m lets the arm drift in torque mode. 0: no warning.
+    zero_temp_warn_c: float = 10.0
 
     def validate(self) -> None:
         if len(self.torque_limit_nm) != self.n_joints:
@@ -274,6 +289,8 @@ class ControllerConfig:
         if not (math.isfinite(self.enable_mismatch_limit_nm)
                 and self.enable_mismatch_limit_nm >= 0.0):
             raise ValueError("enable_mismatch_limit_nm must be >= 0 (0 = no check).")
+        if not (math.isfinite(self.zero_temp_warn_c) and self.zero_temp_warn_c >= 0.0):
+            raise ValueError("zero_temp_warn_c must be >= 0 (0 = no warning).")
 
 
 @dataclass
@@ -386,6 +403,9 @@ class Gen2Controller:
         self._tick = 0
         self._last_position_deg: Optional[list[float]] = None
         self._last_diagnostics: Optional[dict] = None
+        # Actuator temperatures when the torque sensors were last zeroed by this
+        # bridge (None: not zeroed this session, or temperatures unknown then).
+        self._zero_temps: Optional[list[float]] = None
         self._diagnostics_ok = True
         # (t, pos_deg, vel_deg_s, effort_nm) for the settle check; a little
         # more than SETTLE_SEC at the control rate.
@@ -588,7 +608,28 @@ class Gen2Controller:
             for addr in ACTUATOR_ADDRESSES[:self._cfg.n_joints]:
                 sdk.set_torque_zero(addr)
         ok = self._sdk_call_bounded("SetTorqueZero", zero)
-        return ok, "Torque sensors zeroed." if ok else "SetTorqueZero failed."
+        if not ok:
+            return False, "SetTorqueZero failed."
+        diag = self._last_diagnostics
+        if diag is not None and time.time() - diag["time"] <= ZERO_TEMP_MAX_AGE_SEC:
+            self._zero_temps = [float(t) for t in diag["actuator_temp_c"]]
+            return True, ("Torque sensors zeroed at actuator temps (C) "
+                          f"{[round(t, 1) for t in self._zero_temps]}.")
+        self._zero_temps = None
+        return True, "Torque sensors zeroed (actuator temperatures unknown -- no drift warning)."
+
+    def zero_temp_drift(self) -> Optional[tuple[int, float, float, float]]:
+        """(1-based joint, temp at zero, temp now, change) for the joint whose
+        temperature has moved most since zeroing, if that's more than
+        zero_temp_warn_c; else None."""
+        limit = self._cfg.zero_temp_warn_c
+        zero, diag = self._zero_temps, self._last_diagnostics
+        if limit <= 0.0 or zero is None or diag is None:
+            return None
+        now = diag["actuator_temp_c"]
+        j = max(range(min(len(zero), len(now))), key=lambda i: abs(now[i] - zero[i]))
+        d = now[j] - zero[j]
+        return (j + 1, zero[j], now[j], d) if abs(d) > limit else None
 
     # ── Connection ────────────────────────────────────────────────────────────
 
@@ -755,6 +796,8 @@ class Gen2Controller:
                                "setup step is responsible.")
             prot = ("firmware default" if cfg.torque_robot_protection < 0
                     else cfg.torque_robot_protection)
+            drift = self.zero_temp_drift()
+            drift_note = f" {zero_temp_drift_message(*drift)}" if drift else ""
             return True, (f"Torque control ENABLED ({cfg.torque_control_type}, "
                           f"payload {cfg.gravity_payload[0]:.2f} kg, robot protection {prot}, "
                           f"ripple x{cfg.torque_correction_scale:g}"
@@ -763,7 +806,7 @@ class Gen2Controller:
                           f"{'' if self._gravity_correction else ' (none)'}, "
                           f"sensor vs gravity estimate at enable: largest "
                           f"{abs(mismatch[worst]):.2f} N*m on joint {worst + 1}; "
-                          f"confirmed after {result.waited_sec:.2f}s).")
+                          f"confirmed after {result.waited_sec:.2f}s).{drift_note}")
         except Exception as exc:
             try:
                 self._sdk.switch_trajectory_torque(False)
@@ -1037,7 +1080,13 @@ class Gen2Controller:
             return
         info["actuator_temp_c"] = info["actuator_temp_c"][:self._cfg.n_joints]
         info["time"] = time.time()
+        if self._zero_temps is not None:
+            info["zero_temp_c"] = list(self._zero_temps)
         self._last_diagnostics = info
+        drift = self.zero_temp_drift()
+        if drift is not None:
+            self._log_throttled("warn", "zero_temp_drift", zero_temp_drift_message(*drift),
+                                ZERO_TEMP_WARN_INTERVAL_SEC)
 
     def _gravity_correction_for(self, pos_deg) -> list[float]:
         if self._gravity_correction is None:

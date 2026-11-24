@@ -27,7 +27,7 @@ Usage:
     python3 fit_gravity_correction.py OUT.json SWEEP.csv [SWEEP2.csv ...]
         --payload 0.56 0 0 -0.159 --recorded-payload KG X Y Z
         [--ripple config/ripple_arm0.csv] [--joints 2 3 4 5 6] [--no-offsets]
-        [--candle-weight 3]
+        [--no-candle-constraint]
         [--urdf config/gen2_kinova_flat.urdf] [--note TEXT]
 """
 
@@ -98,12 +98,34 @@ def payload_torque(model, data, pos_deg, payload):
     return (Jv.T @ np.array([0.0, 0.0, m * G]))[:N]
 
 
+def candle_zero_target(rows, ripple, rec_payload, op_payload, model, data):
+    """(candle pose, target) the correction must hit exactly at candle.
+
+    Right after zero_torque_sensors at candle every sensor reads 0 there, so
+    the torque the bridge must add is 0 - ripple - the firmware's estimate.
+    The firmware's candle estimate is read from the sweeps' candle stops (it
+    repeats to ~0.01 N*m); their *measured* torques are not used -- they were
+    taken long after zeroing and carry sensor drift (-0.18..+0.50 N*m on
+    joint 2). Converted to the operating payload like every other target."""
+    cand = [r for r in rows if r["label"].startswith("candle")]
+    if not cand:
+        return None
+    q = cand[0]["q"]
+    est = np.mean([r["est"] for r in cand], axis=0)
+    t = (-np.asarray(ripple.offsets(q, N)) - est
+         + payload_torque(model, data, q, rec_payload)
+         - payload_torque(model, data, q, op_payload))
+    return q, t
+
+
 def fit(model, data, rows, ripple, rec_payload, op_payload, joints, offsets,
-        candle_weight=0.0):
+        candle=None):
     """Returns (theta, offsets_nm, rank, report dict, per-row targets/Y).
-    candle_weight > 0 also fits the 'candle_*' stops, each counted that many
-    times: joint 2 carries almost no gravity there, so they pin its offset,
-    which the loaded poses alone leave loose."""
+    candle: (pose, target) from candle_zero_target -- the fit then passes
+    exactly through it on every fitted joint (least squares on the rest).
+    Joint 2 carries almost no gravity at candle, so without this nothing
+    pins its offset and the correction there came out ~0.6 N*m too big,
+    enough to tip the arm ~20 deg off candle in torque mode (2026-11-24)."""
     jm = [j - 1 for j in joints]
     Ys, T = [], []
     for r in rows:
@@ -119,7 +141,6 @@ def fit(model, data, rows, ripple, rec_payload, op_payload, joints, offsets,
     candm = np.char.startswith(lab.astype(str), "candle")
     if fitm.sum() < 3:
         sys.exit("Need at least 3 'fit' poses.")
-    weight = np.where(candm, candle_weight, 1.0)
     ncols = Ys.shape[2]
 
     def design(mask):
@@ -131,15 +152,40 @@ def fit(model, data, rows, ripple, rec_payload, op_payload, joints, offsets,
                     o = [0.0] * len(jm)
                     o[k] = 1.0
                     row += o
-                w = np.sqrt(weight[i])
-                A.append([w * v for v in row])
-                b.append(w * T[i, j])
+                A.append(row)
+                b.append(T[i, j])
         return np.array(A), np.array(b)
 
-    A, b = design(fitm | (candm if candle_weight > 0 else np.zeros_like(fitm)))
-    U, s, Vt = np.linalg.svd(A, full_matrices=False)
-    rank = int((s > s[0] * 1e-8).sum())
-    x = Vt[:rank].T @ ((U[:, :rank].T @ b) / s[:rank])
+    def minnorm(M, y):
+        U, sv, Vt = np.linalg.svd(M, full_matrices=False)
+        r = int((sv > sv[0] * 1e-8).sum())
+        return Vt[:r].T @ ((U[:, :r].T @ y) / sv[:r]), r
+
+    A, b = design(fitm)
+    if candle is None:
+        x, rank = minnorm(A, b)
+    else:
+        # Equality constraints Cx = d at candle; least squares in their null space.
+        qc, tc = candle
+        Yc = gc.regressor(model, data, qc, N)
+        Cm, d = [], []
+        for k, j in enumerate(jm):
+            row = list(Yc[j])
+            if offsets:
+                o = [0.0] * len(jm)
+                o[k] = 1.0
+                row += o
+            Cm.append(row)
+            d.append(tc[j])
+        Cm, d = np.array(Cm), np.array(d)
+        xp, rc = minnorm(Cm, d)
+        _, svc, Vtc = np.linalg.svd(Cm)
+        Nul = Vtc[rc:].T
+        z, rz = minnorm(A @ Nul, b - A @ xp)
+        x = xp + Nul @ z
+        rank = rc + rz
+        if np.max(np.abs(Cm @ x - d)) > 1e-6:
+            sys.exit("Candle constraint can't be met with these joints/offsets.")
     theta = x[:ncols]
     offs = np.zeros(N)
     if offsets:
@@ -183,10 +229,9 @@ def main():
                          "bridge warns that the correction is provisional")
     ap.add_argument("--ripple", default=DEFAULT_RIPPLE)
     ap.add_argument("--joints", type=int, nargs="+", default=[2, 3, 4, 5, 6])
-    ap.add_argument("--candle-weight", type=float, default=0.0,
-                    help="also fit the candle_start/candle_end stops, each counted this many "
-                         "times (3 on arm -0): they pin joint 2's offset at near-zero load. "
-                         "0: scored only")
+    ap.add_argument("--no-candle-constraint", action="store_true",
+                    help="don't force the correction at candle to what a fresh zero there "
+                         "implies (-ripple - the firmware's candle estimate)")
     ap.add_argument("--no-offsets", action="store_true",
                     help="no per-joint constants (they assume zeroing at candle each session)")
     ap.add_argument("--urdf", default=DEFAULT_URDF)
@@ -204,8 +249,13 @@ def main():
     model = gc.load_model(args.urdf, N)
     data = model.createData()
     ripple = TorqueCorrection(load_table_file(args.ripple, N), 1.0, CONTINUOUS)
+    candle = (None if args.no_candle_constraint
+              else candle_zero_target(rows, ripple, rec, args.payload, model, data))
+    if candle is None and not args.no_candle_constraint:
+        sys.exit("No candle_start/candle_end stops to anchor the fit at candle; pass "
+                 "--no-candle-constraint to fit without it.")
     theta, offs, rank, report, C = fit(model, data, rows, ripple, rec, args.payload,
-                                       args.joints, not args.no_offsets, args.candle_weight)
+                                       args.joints, not args.no_offsets, candle)
 
     fit_rows = [i for i, r in enumerate(rows) if r["label"] == "fit"][:N_CHECK_POSES]
     spec = {
@@ -220,7 +270,7 @@ def main():
         "ripple_table": os.path.basename(args.ripple),
         "sources": [os.path.basename(p) for p in args.sweeps],
         "identifiable_params": rank,
-        "candle_weight": args.candle_weight,
+        "candle_target_nm": None if candle is None else candle[1].round(4).tolist(),
         "report": report,
         "built": datetime.date.today().isoformat(),
         "note": args.note,

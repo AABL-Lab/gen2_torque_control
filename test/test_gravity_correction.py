@@ -210,22 +210,24 @@ def test_infer_recorded_payload(model):
     assert cz == pytest.approx(-0.159, abs=1e-6)
 
 
-def test_candle_weight_fits_candle_stops(model):
-    """Candle stops are scored only by default; with candle_weight they're fitted."""
+def test_candle_constraint_hits_fresh_zero_target(model):
+    """With the candle constraint the correction at candle is exactly
+    -ripple - firmware estimate there, whatever the candle stops measured."""
     data = model.createData()
     rng = np.random.default_rng(4)
     theta = rng.normal(0, 0.05, 60)
     offs = np.array([0, 0.4, -0.3, 0.2, 0.05, -0.1, 0])
     ripple = TorqueCorrection({}, 1.0, [0, 2, 4, 6])
-    labels = ["fit"] * len(POSES)
-    rows = _rows(model, theta, offs, ripple, labels)
+    rows = _rows(model, theta, offs, ripple, ["fit"] * len(POSES))
     candle = [156, 180, 180, 180, 180, 180, 180]
-    est = np.zeros(7)
-    true_c = gc.regressor(model, data, candle, 7) @ theta + offs
-    rows.append({"label": "candle_start", "q": candle, "meas": est + true_c + 0.3, "est": est})
+    est = np.array([0.0, -0.16, -0.21, 0.51, 0.05, 0.29, 0.0])
+    # measured long after zeroing: drifted by +0.5 on joint 2 -- must be ignored
+    rows.append({"label": "candle_start", "q": candle, "meas": est + 0.5, "est": est})
     rec = [0.56, 0, 0, -0.159]
-    *_, rep0, C0 = fitmod.fit(model, data, rows, ripple, rec, rec, [2, 3, 4, 5, 6], True)
-    *_, rep3, C3 = fitmod.fit(model, data, rows, ripple, rec, rec, [2, 3, 4, 5, 6], True, 3.0)
-    assert "candle" in rep0 and "candle" in rep3
-    # Unfitted, the candle stop's 0.3 N*m disagreement stays; fitted, it's pulled in.
-    assert max(rep3["candle"]["rms_after_nm"]) < max(rep0["candle"]["rms_after_nm"])
+    target = fitmod.candle_zero_target(rows, ripple, rec, rec, model, data)
+    np.testing.assert_allclose(target[1][1:6], -est[1:6], atol=1e-9)
+    th, of, rank, rep, C = fitmod.fit(model, data, rows, ripple, rec, rec,
+                                      [2, 3, 4, 5, 6], True, target)
+    got = gc.regressor(model, data, candle, 7) @ th + of
+    np.testing.assert_allclose(got[1:6], -est[1:6], atol=1e-6)
+    assert "candle" in rep
