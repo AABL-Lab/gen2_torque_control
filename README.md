@@ -39,6 +39,9 @@ ROS 2 joint-torque bridge for the Kinova Gen2 JACO (`j2s7s300`, USB)
 
 ### Key parameters
 
+`gen2_torque_control.launch.py` (and springcontroller's `gen2_spring.launch.py start_bridge:=true`) default to arm -0's fitted setup: `gravity_payload:="[0.56, 0.0, 0.0, -0.159]"`, `torque_correction_file:=ripple_arm0.csv`, `gravity_correction_file:=gravity_correction_arm0.json`. For another arm or end effector, override all three (`''` turns a correction off). The node's own `gravity_payload` default below applies only when it's run without the launch file.
+
+
 - `gravity_payload` `[mass_kg, com_x, com_y, com_z]`
   - Default `[0.55, 0, 0, 0]`, tuned by feel on arm -0 with the adaptor + Robotiq 2F-85: 0 kg sags, 0.75 kg and above float back to candle, 0.5 kg felt near neutral without springs, 0.55 kg best with springs on.
   - It's less than the real end-effector mass (about 0.93 kg) because the firmware's built-in model already includes some end-effector mass.
@@ -54,6 +57,9 @@ ROS 2 joint-torque bridge for the Kinova Gen2 JACO (`j2s7s300`, USB)
 - `enable_mismatch_limit_nm`: 2.0. Enable is refused if any joint's torque sensor is further than this from the firmware's gravity estimate, averaged over 5 reads after the payload is set. `0` turns the check off.
   - The firmware itself rejects torque mode at about 2 N·m and drops back out within 0.1 s. In arm -0's bags, 38 of 98 drop-outs were this, almost all on joint 4 near its sensor-ripple troughs (about 60/150/240/330°; 326–327° most often, next to the 330° limit).
   - The refusal names the joint; move it 10–20° and enable again. Every `ENABLED` line logs the largest mismatch, to refine the limit.
+- `zero_temp_warn_c`: 10.0. `zero_torque_sensors` records the actuator temperatures (from the diagnostics read), and the bridge warns once a minute, and in the `ENABLED` line, while any joint is more than this many °C from its temperature at zeroing. `0` turns it off.
+  - On arm -0, joint 2's sensor drifts with heat: about 0.011 N·m/°C with no load, plus about the same again at 24 N·m (2026-11-24). Joint 2 holds still in torque mode with up to about ±0.3 N·m of gravity error and drifts beyond that, so a cold zero followed by a hot arm (24 → 51 °C) let it sag.
+  - Zero at candle once the arm has warmed up, and again after a large temperature change. The diagnostics JSON carries `zero_temp_c` once zeroed.
 - `torque_safety_factor` (0..1): a velocity threshold above which the firmware drops back to position mode itself.
   - The node notices, and publishes `DISABLED`.
 - `torque_limit_nm`: `[40, 80, 40, 40, 20, 20, 20]` (URDF effort limits).
@@ -331,6 +337,8 @@ To find the recorded payload: go to a sweep pose where the payload makes a big d
 python3 tools/infer_recorded_payload.py gravity_s1.csv payload_check.jsonl
 ```
 It prints the payload and the refit command. Until a file has been fitted with `--recorded-payload-checked`, the bridge logs that it is provisional.
+
+The fit is constrained at candle: right after `zero_torque_sensors` every sensor reads 0 there, so the correction at candle is set to exactly −ripple − the firmware's candle estimate (read from the sweeps' candle stops). Without it nothing pins joint 2's offset, since it carries almost no gravity at candle, and on 2026-11-24 the correction pushed joint 2 about 0.6 N·m and tipped the arm about 20° off candle. `--no-candle-constraint` turns it off.
 
 ## Drop-out rate test
 
