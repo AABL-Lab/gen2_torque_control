@@ -27,6 +27,7 @@ Usage:
     python3 fit_gravity_correction.py OUT.json SWEEP.csv [SWEEP2.csv ...]
         --payload 0.56 0 0 -0.159 --recorded-payload KG X Y Z
         [--ripple config/ripple_arm0.csv] [--joints 2 3 4 5 6] [--no-offsets]
+        [--candle-weight 3]
         [--urdf config/gen2_kinova_flat.urdf] [--note TEXT]
 """
 
@@ -97,8 +98,12 @@ def payload_torque(model, data, pos_deg, payload):
     return (Jv.T @ np.array([0.0, 0.0, m * G]))[:N]
 
 
-def fit(model, data, rows, ripple, rec_payload, op_payload, joints, offsets):
-    """Returns (theta, offsets_nm, rank, report dict, per-row targets/Y)."""
+def fit(model, data, rows, ripple, rec_payload, op_payload, joints, offsets,
+        candle_weight=0.0):
+    """Returns (theta, offsets_nm, rank, report dict, per-row targets/Y).
+    candle_weight > 0 also fits the 'candle_*' stops, each counted that many
+    times: joint 2 carries almost no gravity there, so they pin its offset,
+    which the loaded poses alone leave loose."""
     jm = [j - 1 for j in joints]
     Ys, T = [], []
     for r in rows:
@@ -111,8 +116,10 @@ def fit(model, data, rows, ripple, rec_payload, op_payload, joints, offsets):
     Ys, T = np.array(Ys), np.array(T)
     lab = np.array([r["label"] for r in rows])
     fitm = lab == "fit"
+    candm = np.char.startswith(lab.astype(str), "candle")
     if fitm.sum() < 3:
         sys.exit("Need at least 3 'fit' poses.")
+    weight = np.where(candm, candle_weight, 1.0)
     ncols = Ys.shape[2]
 
     def design(mask):
@@ -124,11 +131,12 @@ def fit(model, data, rows, ripple, rec_payload, op_payload, joints, offsets):
                     o = [0.0] * len(jm)
                     o[k] = 1.0
                     row += o
-                A.append(row)
-                b.append(T[i, j])
+                w = np.sqrt(weight[i])
+                A.append([w * v for v in row])
+                b.append(w * T[i, j])
         return np.array(A), np.array(b)
 
-    A, b = design(fitm)
+    A, b = design(fitm | (candm if candle_weight > 0 else np.zeros_like(fitm)))
     U, s, Vt = np.linalg.svd(A, full_matrices=False)
     rank = int((s > s[0] * 1e-8).sum())
     x = Vt[:rank].T @ ((U[:, :rank].T @ b) / s[:rank])
@@ -145,7 +153,7 @@ def fit(model, data, rows, ripple, rec_payload, op_payload, joints, offsets):
 
     C = np.array([corr(i) for i in range(len(rows))])
     report = {}
-    for name, mask in (("fit", fitm), ("holdout", lab == "holdout")):
+    for name, mask in (("fit", fitm), ("holdout", lab == "holdout"), ("candle", candm)):
         if mask.any():
             report[name] = {
                 "poses": int(mask.sum()),
@@ -175,6 +183,10 @@ def main():
                          "bridge warns that the correction is provisional")
     ap.add_argument("--ripple", default=DEFAULT_RIPPLE)
     ap.add_argument("--joints", type=int, nargs="+", default=[2, 3, 4, 5, 6])
+    ap.add_argument("--candle-weight", type=float, default=0.0,
+                    help="also fit the candle_start/candle_end stops, each counted this many "
+                         "times (3 on arm -0): they pin joint 2's offset at near-zero load. "
+                         "0: scored only")
     ap.add_argument("--no-offsets", action="store_true",
                     help="no per-joint constants (they assume zeroing at candle each session)")
     ap.add_argument("--urdf", default=DEFAULT_URDF)
@@ -193,7 +205,7 @@ def main():
     data = model.createData()
     ripple = TorqueCorrection(load_table_file(args.ripple, N), 1.0, CONTINUOUS)
     theta, offs, rank, report, C = fit(model, data, rows, ripple, rec, args.payload,
-                                       args.joints, not args.no_offsets)
+                                       args.joints, not args.no_offsets, args.candle_weight)
 
     fit_rows = [i for i, r in enumerate(rows) if r["label"] == "fit"][:N_CHECK_POSES]
     spec = {
@@ -208,6 +220,7 @@ def main():
         "ripple_table": os.path.basename(args.ripple),
         "sources": [os.path.basename(p) for p in args.sweeps],
         "identifiable_params": rank,
+        "candle_weight": args.candle_weight,
         "report": report,
         "built": datetime.date.today().isoformat(),
         "note": args.note,
@@ -225,7 +238,7 @@ def main():
     print(f"Recorded payload {rec}; fitted for {args.payload}.")
     jl = " ".join(f"{'j' + str(j):>6s}" for j in args.joints)
     print(f"{'':10s} {'rms before':>14s} {jl}   {'after':>6s} {jl}")
-    for name in ("fit", "holdout"):
+    for name in ("fit", "holdout", "candle"):
         if name in report:
             rb = " ".join(f"{v:6.3f}" for v in report[name]["rms_before_nm"])
             ra = " ".join(f"{v:6.3f}" for v in report[name]["rms_after_nm"])
