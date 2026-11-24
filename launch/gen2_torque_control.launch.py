@@ -95,9 +95,9 @@ def generate_launch_description():
             description="Serial port of the Robotiq 2F-85's RS-485 adapter "
                         "(udev/11-robotiq-2f85.rules); '' = no gripper."),
         DeclareLaunchArgument(
-            "gripper_force", default_value="64",
-            description="Robotiq grip force, 0..255. Holding an object hums; lower "
-                        "is quieter but grips less firmly."),
+            "gripper_force", default_value="0",
+            description="Robotiq grip force, 0..255; 0 = gentlest (still firm) and "
+                        "quiet. Higher grips harder but hums while holding."),
         DeclareLaunchArgument(
             "gripper_speed", default_value="128",
             description="Robotiq open/close speed, 0..255."),

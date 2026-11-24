@@ -130,7 +130,7 @@ RS-485 cable, so it works whether or not torque control is on.
 
 - Parameters:
   - `gripper_port`: default `/dev/robotiq_2f85`; launch argument `gripper_port:=''` = no gripper.
-  - `gripper_speed`, `gripper_force`: 0..255, default 128 / 64; also launch
+  - `gripper_speed`, `gripper_force`: 0..255, default 128 / 0; also launch
     arguments, e.g. `ros2 launch gen2_torque_control gen2_torque_control.launch.py gripper_force:=30`.
     Read once at startup.
   - `gripper_baud`, `gripper_slave_id`, `gripper_poll_sec`.
@@ -148,9 +148,11 @@ RS-485 cable, so it works whether or not torque control is on.
   2 stopped on contact while closing, 3 at the requested position, no object.
   `gripper_status` carries it as `object_code`. If the topic doesn't show up in
   `ros2 topic list`, try `ros2 daemon stop` and list again.
-- A hum while holding an object is normal: the gripper keeps regulating
-  grip force (`gripper_status` shows `object (closing)` and a small
-  `current`). 
+- `gripper_force` sets the grip force at contact, from the minimum at 0 to
+  the maximum at 255. 0 is the default: it still grips firmly and holds
+  quietly. At higher forces a hum while holding an object is normal: the
+  gripper keeps regulating grip force (`gripper_status` shows
+  `object (closing)` and a small `current`).
 - Use the launch file, not `ros2 run`: only the launch file puts the Kinova
   SDK directory on `LD_LIBRARY_PATH`, and without it the arm fails to connect
   (InitAPI 2002).

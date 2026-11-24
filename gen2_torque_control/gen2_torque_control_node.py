@@ -114,7 +114,7 @@ class Gen2TorqueControlNode(Node):
         self.declare_parameter("gripper_baud", 115200)
         self.declare_parameter("gripper_slave_id", DEFAULT_SLAVE_ID)
         self.declare_parameter("gripper_speed", 128)  # 0..255
-        self.declare_parameter("gripper_force", 64)   # 0..255
+        self.declare_parameter("gripper_force", 0)    # 0..255; 0 = gentlest grip
         self.declare_parameter("gripper_poll_sec", 0.5)
 
         p = lambda name: self.get_parameter(name).value  # noqa: E731
