@@ -498,7 +498,11 @@ class Gen2Controller:
             self._restore_position_mode()
         self._cmd_stale_warned = False
         self._on_status(ok)
-        (self._log.info if ok else self._log.error)(msg)
+        # Separate calls: rclpy fixes a call site's severity at its first use.
+        if ok:
+            self._log.info(msg)
+        else:
+            self._log.error(msg)
         return ok, msg
 
     def disable(self) -> tuple[bool, str]:
@@ -1008,8 +1012,10 @@ class Gen2Controller:
             with self._state_lock:
                 if self._mode is Mode.MOVING:
                     self._mode = Mode.IDLE
-            (self._log.info if status == "SUCCEEDED" else self._log.warn)(
-                f"Joint move finished: {status}")
+            if status == "SUCCEEDED":
+                self._log.info(f"Joint move finished: {status}")
+            else:
+                self._log.warn(f"Joint move finished: {status}")
             self._on_move_status(status)
 
     # ── Helpers ───────────────────────────────────────────────────────────────
