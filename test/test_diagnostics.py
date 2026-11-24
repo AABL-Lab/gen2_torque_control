@@ -60,9 +60,9 @@ def test_drop_message_quotes_temperatures():
     assert ctrl.enable()[0]
     sdk.torque_mode = 0                          # firmware leaves torque mode
     ctrl.step()
-    err = [m for lvl, m in log.lines if lvl == "error"]
-    assert err and "left torque mode on its own" in err[-1]
-    assert "Last actuator temps (C): [40.0, 40.0, 40.0, 40.0, 40.0, 40.0, 40.0]" in err[-1]
+    drop = [m for lvl, m in log.lines if lvl == "error" and "left torque mode on its own" in m]
+    assert drop
+    assert "Last actuator temps (C): [40.0, 40.0, 40.0, 40.0, 40.0, 40.0, 40.0]" in drop[-1]
 
 
 def test_off_when_zero():

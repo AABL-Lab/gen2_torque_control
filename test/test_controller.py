@@ -389,3 +389,67 @@ def test_enable_mismatch_check_off_and_ignored_joints():
     assert not ok and "joint 3 -2.50" in msg and "330 deg" not in msg
     with pytest.raises(ValueError):
         ControllerConfig(enable_mismatch_limit_nm=-1.0).validate()
+
+
+def _firmware_drop(ctrl, sdk, held_sec=5.0):
+    """Torque on for held_sec, then the firmware leaves torque mode by itself."""
+    ctrl._enabled_at = time.perf_counter() - held_sec
+    sdk.torque_mode = 0
+    ctrl.set_torque_command([0.0] * 7)
+    ctrl.step()
+
+
+def _wait(pred, timeout=1.0):
+    end = time.time() + timeout
+    while time.time() < end and not pred():
+        time.sleep(0.01)
+    return pred()
+
+
+def test_auto_reenable_after_firmware_drop_rate_limited():
+    ctrl, sdk, status, _, _ = make(mode_check_every=1, auto_reenable_delay_sec=0.0)
+    assert ctrl.enable()[0]
+    for k in (1, 2):
+        _firmware_drop(ctrl, sdk)
+        assert _wait(lambda: ctrl.enabled), f"drop {k} not re-enabled"
+        assert any(f"({k} of 2 allowed per minute)" in m for _, m in ctrl._log.lines)
+    _firmware_drop(ctrl, sdk)                     # third within the minute
+    time.sleep(0.1)
+    assert not ctrl.enabled and status[-1] is False
+    assert any("already re-enabled 2 time(s)" in m for _, m in ctrl._log.lines)
+    ctrl._auto_reenables[0] -= 61.0               # oldest one ages out of the window
+    assert ctrl.enable()[0]
+    _firmware_drop(ctrl, sdk)
+    assert _wait(lambda: ctrl.enabled)
+
+
+def test_auto_reenable_skips_immediate_rejection_and_watchdog():
+    ctrl, sdk, _, _, _ = make(mode_check_every=1, auto_reenable_delay_sec=0.0)
+    assert ctrl.enable()[0]
+    _firmware_drop(ctrl, sdk, held_sec=0.1)       # firmware rejecting the pose
+    time.sleep(0.1)
+    assert not ctrl.enabled
+    assert any("rejecting this pose" in m for _, m in ctrl._log.lines)
+    ctrl2, sdk2, _, _, _ = make(cmd_timeout_sec=0.05, auto_reenable_delay_sec=0.0)
+    assert ctrl2.enable()[0]
+    ctrl2._last_cmd_time = time.perf_counter() - 1.0   # command stream died
+    ctrl2.step()
+    time.sleep(0.1)
+    assert not ctrl2.enabled
+    assert not any("automatically" in m for _, m in ctrl2._log.lines)
+
+
+def test_auto_reenable_cancelled_by_disable_or_off():
+    ctrl, sdk, _, _, _ = make(mode_check_every=1, auto_reenable_delay_sec=0.2)
+    assert ctrl.enable()[0]
+    _firmware_drop(ctrl, sdk)
+    ctrl.disable()                                # user disables during the delay
+    time.sleep(0.35)
+    assert not ctrl.enabled
+    ctrl, sdk, _, _, _ = make(mode_check_every=1, auto_reenable_per_min=0)
+    assert ctrl.enable()[0]
+    _firmware_drop(ctrl, sdk)
+    time.sleep(0.1)
+    assert not ctrl.enabled
+    with pytest.raises(ValueError):
+        ControllerConfig(auto_reenable_per_min=-1).validate()

@@ -9,6 +9,9 @@ over a fixed window does. Run it once per setting you want to compare (e.g.
 launch the bridge with torque_robot_protection:=0/1/2, or different
 correction scales) and compare the summaries.
 
+Launch the bridge with auto_reenable_per_min:=0 -- it refuses to run
+otherwise, since the bridge's own re-enables would fight this test's.
+
 It is its own command source: it publishes zero torques on
 /gen2/joint_torque_command at 100 Hz (don't run another publisher, or
 springcontroller), enables torque mode, and watches. The reason for each
@@ -228,6 +231,21 @@ class Monitor:
 
 # ── ROS side ──────────────────────────────────────────────────────────────────
 
+def bridge_auto_reenable(node) -> int:
+    """The bridge's auto_reenable_per_min, or 0 if it doesn't have one (older
+    bridge) or doesn't answer."""
+    import rclpy
+    from rcl_interfaces.srv import GetParameters
+    cli = node.create_client(GetParameters, "/gen2_torque_node/get_parameters")
+    if not cli.wait_for_service(timeout_sec=2.0):
+        return 0
+    fut = cli.call_async(GetParameters.Request(names=["auto_reenable_per_min"]))
+    rclpy.spin_until_future_complete(node, fut, timeout_sec=2.0)
+    if not fut.done() or fut.result() is None or not fut.result().values:
+        return 0
+    return int(fut.result().values[0].integer_value)
+
+
 def run(args) -> None:
     import rclpy
     from rcl_interfaces.msg import Log
@@ -286,6 +304,11 @@ def run(args) -> None:
         if status["enabled"]:
             sys.exit("Torque mode is already ENABLED -- something else is commanding the arm. "
                      "Disable it first.")
+        auto = bridge_auto_reenable(node)
+        if auto and not args.allow_auto_reenable:
+            sys.exit(f"The bridge re-enables torque itself after drop-outs "
+                     f"(auto_reenable_per_min={auto}), which would fight this test's own "
+                     "re-enables. Relaunch it with auto_reenable_per_min:=0.")
         print(f"[{args.label}] start pose (deg): {[round(p, 1) for p in mon.pose]}; "
               f"window {args.duration:.0f} s of torque-on time.")
         last_report = 0
@@ -356,6 +379,8 @@ def main() -> None:
                     help="torque-on time to accumulate, s")
     ap.add_argument("--log", default="dropouts.csv")
     ap.add_argument("--max-reenables", type=int, default=20)
+    ap.add_argument("--allow-auto-reenable", action="store_true",
+                    help="run even if the bridge re-enables torque itself after drop-outs")
     ap.add_argument("--settle-sec", type=float, default=2.0,
                     help="arm must be still this long before a re-enable")
     ap.add_argument("--still-deg-s", type=float, default=0.5)

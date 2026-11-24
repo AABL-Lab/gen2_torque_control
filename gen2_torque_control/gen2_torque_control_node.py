@@ -90,6 +90,8 @@ class Gen2TorqueControlNode(Node):
         self.declare_parameter("torque_mode_confirm_sec", _DEFAULTS.torque_mode_confirm_sec)
         self.declare_parameter("enable_mismatch_limit_nm", _DEFAULTS.enable_mismatch_limit_nm)
         self.declare_parameter("zero_temp_warn_c", _DEFAULTS.zero_temp_warn_c)
+        self.declare_parameter("auto_reenable_per_min", _DEFAULTS.auto_reenable_per_min)
+        self.declare_parameter("auto_reenable_delay_sec", _DEFAULTS.auto_reenable_delay_sec)
         self.declare_parameter("gravity_type", _DEFAULTS.gravity_type)
         # Empty double arrays can't be declared from a default; use a
         # one-element placeholder and treat [0.0] as "none".
@@ -138,6 +140,8 @@ class Gen2TorqueControlNode(Node):
             torque_mode_confirm_sec=p("torque_mode_confirm_sec"),
             enable_mismatch_limit_nm=float(p("enable_mismatch_limit_nm")),
             zero_temp_warn_c=float(p("zero_temp_warn_c")),
+            auto_reenable_per_min=int(p("auto_reenable_per_min")),
+            auto_reenable_delay_sec=float(p("auto_reenable_delay_sec")),
             gravity_type=p("gravity_type"),
             gravity_params=gravity_params,
             gravity_payload=list(p("gravity_payload")),

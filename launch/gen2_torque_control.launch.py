@@ -34,6 +34,8 @@ def _bridge_node(context, *args, **kwargs):
                 LaunchConfiguration("enable_mismatch_limit_nm").perform(context)),
             "zero_temp_warn_c": float(
                 LaunchConfiguration("zero_temp_warn_c").perform(context)),
+            "auto_reenable_per_min": int(
+                LaunchConfiguration("auto_reenable_per_min").perform(context)),
             "gripper_port": LaunchConfiguration("gripper_port"),
             # int(): the node declares these as integers, and a launch
             # argument is always a string.
@@ -99,6 +101,11 @@ def generate_launch_description():
             description="Warn when an actuator's temperature has moved more than this (C) "
                         "since zero_torque_sensors -- joint 2's sensor drifts with heat. "
                         "0 = no warning."),
+        DeclareLaunchArgument(
+            "auto_reenable_per_min", default_value="2",
+            description="Re-enable torque automatically after the firmware drops it on its "
+                        "own, at most this many times per minute; 0 = off (use 0 with "
+                        "tools/dropout_test.py)."),
         DeclareLaunchArgument(
             "gripper_port", default_value="/dev/robotiq_2f85",
             description="Serial port of the Robotiq 2F-85's RS-485 adapter "

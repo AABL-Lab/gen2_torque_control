@@ -141,6 +141,8 @@ ENABLE_MISMATCH_SAMPLES = 5
 J4_RIPPLE_TROUGHS_DEG = (60, 150, 240, 330)
 
 
+AUTO_REENABLE_WINDOW_SEC = 60.0
+AUTO_REENABLE_MIN_HELD_SEC = 1.0    # shorter: the firmware rejected the pose -- don't retry
 ZERO_TEMP_MAX_AGE_SEC = 5.0          # diagnostics older than this don't count at zeroing
 ZERO_TEMP_WARN_INTERVAL_SEC = 60.0
 
@@ -257,6 +259,14 @@ class ControllerConfig:
     # (2026-11-24: ~0.011 N*m/C at no load, ~0.022 at 24 N*m), and an error
     # over ~0.3 N*m lets the arm drift in torque mode. 0: no warning.
     zero_temp_warn_c: float = 10.0
+    # After the firmware drops torque mode on its own (not a watchdog, SDK or
+    # user disable), re-enable after auto_reenable_delay_sec -- at most this
+    # many times in any 60 s; a further drop within the minute stays disabled.
+    # Arm -0 drops ~0.3-0.5/min at random with the arm still (README, "Open
+    # issue"). Drops within AUTO_REENABLE_MIN_HELD_SEC of enabling are the
+    # firmware rejecting the pose and are never retried. 0: off.
+    auto_reenable_per_min: int = 2
+    auto_reenable_delay_sec: float = 1.0
 
     def validate(self) -> None:
         if len(self.torque_limit_nm) != self.n_joints:
@@ -291,6 +301,11 @@ class ControllerConfig:
             raise ValueError("enable_mismatch_limit_nm must be >= 0 (0 = no check).")
         if not (math.isfinite(self.zero_temp_warn_c) and self.zero_temp_warn_c >= 0.0):
             raise ValueError("zero_temp_warn_c must be >= 0 (0 = no warning).")
+        if self.auto_reenable_per_min < 0:
+            raise ValueError("auto_reenable_per_min must be >= 0 (0 = off).")
+        if not (math.isfinite(self.auto_reenable_delay_sec)
+                and 0.0 <= self.auto_reenable_delay_sec <= 10.0):
+            raise ValueError("auto_reenable_delay_sec must be in [0, 10].")
 
 
 @dataclass
@@ -406,6 +421,10 @@ class Gen2Controller:
         # Actuator temperatures when the torque sensors were last zeroed by this
         # bridge (None: not zeroed this session, or temperatures unknown then).
         self._zero_temps: Optional[list[float]] = None
+        # Automatic re-enables after firmware drop-outs (perf_counter times) and a
+        # generation counter: disable()/shutdown bump it to cancel a pending one.
+        self._auto_reenables: collections.deque = collections.deque()
+        self._auto_reenable_gen = 0
         self._diagnostics_ok = True
         # (t, pos_deg, vel_deg_s, effort_nm) for the settle check; a little
         # more than SETTLE_SEC at the control rate.
@@ -452,6 +471,7 @@ class Gen2Controller:
         on_shutdown callback; shutdown() then finishes the job."""
         self._abort_move.set()
         self._stop_event.set()
+        self._auto_reenable_gen += 1
 
     def shutdown(self) -> None:
         """Stop the loop, restore position mode, close the SDK. Never blocks
@@ -527,6 +547,7 @@ class Gen2Controller:
 
     def disable(self) -> tuple[bool, str]:
         with self._state_lock:
+            self._auto_reenable_gen += 1          # a deliberate disable wins
             was = self._mode
             if was is Mode.MOVING:
                 return False, "A joint move is in progress -- use abort_move."
@@ -853,6 +874,51 @@ class Gen2Controller:
         self._restore_position_mode()
         self._on_status(False)
 
+    def _schedule_auto_reenable(self, held_sec: float) -> None:
+        """After a firmware drop-out: re-enable in auto_reenable_delay_sec on a
+        timer thread (enable() takes up to torque_mode_confirm_sec, too long to
+        block the control loop), unless that would exceed
+        auto_reenable_per_min in the last minute."""
+        n = self._cfg.auto_reenable_per_min
+        if n <= 0:
+            return
+        if not held_sec >= AUTO_REENABLE_MIN_HELD_SEC:
+            self._log.error(
+                f"Not re-enabling automatically: torque dropped {held_sec:.2f}s after "
+                "enable, so the firmware is rejecting this pose (see "
+                "enable_mismatch_limit_nm). Move the arm and enable manually.")
+            return
+        now = time.perf_counter()
+        with self._state_lock:
+            while self._auto_reenables and now - self._auto_reenables[0] > AUTO_REENABLE_WINDOW_SEC:
+                self._auto_reenables.popleft()
+            if len(self._auto_reenables) >= n:
+                limited = True
+            else:
+                limited = False
+                self._auto_reenables.append(now)
+                count = len(self._auto_reenables)
+            gen = self._auto_reenable_gen
+        if limited:
+            self._log.error(
+                f"Not re-enabling automatically: already re-enabled {n} time(s) in the last "
+                f"{AUTO_REENABLE_WINDOW_SEC:.0f} s (auto_reenable_per_min). Enable manually "
+                "once the arm is ready.")
+            return
+        self._log.warn(
+            f"Re-enabling torque automatically in {self._cfg.auto_reenable_delay_sec:.1f} s "
+            f"({count} of {n} allowed per minute).")
+        timer = threading.Timer(self._cfg.auto_reenable_delay_sec, self._auto_reenable, (gen,))
+        timer.daemon = True
+        timer.start()
+
+    def _auto_reenable(self, gen: int) -> None:
+        with self._state_lock:
+            if (gen != self._auto_reenable_gen or self._stop_event.is_set()
+                    or self._mode is not Mode.IDLE):
+                return                            # disabled, shut down or re-enabled since
+        self.enable()                             # logs its own outcome
+
     # ── Control loop ──────────────────────────────────────────────────────────
 
     def _run(self) -> None:
@@ -942,6 +1008,7 @@ class Gen2Controller:
                 f"The arm left torque mode on its own {since:.2f}s after enable "
                 f"(GetTrajectoryTorqueMode = {firmware_mode}).{temps}")
             mode = Mode.IDLE
+            self._schedule_auto_reenable(since)
 
         self._update_silent_joints(pos, vel, eff)
         with self._state_lock:
@@ -1113,5 +1180,12 @@ class Gen2Controller:
         crashed gen3_torque_control when used from two threads)."""
         now = time.perf_counter()
         if now - self._log_gate_times.get(key, -1.0) >= interval_sec:
-            getattr(self._log, level)(message)
+            # One call per severity: rclpy fixes a call site's severity at its
+            # first use, and this helper is shared by warn and error callers.
+            if level == "error":
+                self._log.error(message)
+            elif level == "warn":
+                self._log.warn(message)
+            else:
+                self._log.info(message)
             self._log_gate_times[key] = now
