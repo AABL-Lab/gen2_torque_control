@@ -203,12 +203,15 @@ The node also logs the arm firmware's own view, via `firmware_diag.py`:
     (firmware 0x60205). A full log may be a ring, where new errors overwrite
     old slots without the count changing, so the highest indices aren't
     necessarily the newest.
-- **Every second, in any mode** (`firmware_check_every`, in control ticks;
+- **Every second while torque mode is off** (`firmware_check_every`, in control ticks;
   0 = off):
   - each *new* error-log entry, as a warning (`Firmware error log: #N
     Actuator_Temperature ... data [...]`);
   - any change in the QuickStatus fault flags (`CurrentLimitationStatus`,
     `TorqueSensorsStatus`, `CartesianFaultState`, ...).
+  - Not while torque mode is on: each firmware read takes about 10 ms on
+    arm -0, so a poll stretched that control tick to about 22 ms. The
+    drop-out snapshot and the full-log comparison cover torque mode.
 - **When the arm leaves torque mode on its own:** a snapshot taken *before*
   the node switches back to position mode. It contains the status flags,
   supply voltage and current, the 7 actuator temperatures, and the error

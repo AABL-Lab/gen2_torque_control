@@ -137,9 +137,9 @@ class FirmwareMonitor:
         lines = []
         try:
             self.error_count = sdk.get_system_error_count()
+            shown = min(show_last, self.error_count)
             lines.append(f"Firmware error log holds {self.error_count} entries"
-                         + (f"; newest {min(show_last, self.error_count)}:"
-                            if self.error_count else "."))
+                         + (f"; newest {shown}:" if shown else "."))
             for i in range(max(0, self.error_count - show_last), self.error_count):
                 lines.append("  " + self._entry(sdk, i))
         except Exception as exc:

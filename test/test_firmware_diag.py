@@ -130,3 +130,23 @@ def test_drop_followup_finds_overwritten_entry_in_full_log(monkeypatch):
     warn = log.text("warn")
     assert "Firmware error log after the drop-out" in warn
     assert "1 entry changed of 3" in warn and "#1 current_Actuators" in warn
+
+
+def test_no_firmware_poll_while_in_torque_mode():
+    ctrl, sdk, log = make(firmware_check_every=10)
+    assert ctrl._connect()
+    ctrl.set_torque_command([0.0] * 7)
+    ctrl.step()
+    assert ctrl.enable()[0]
+    before = len(sdk.calls)
+    for _ in range(30):
+        ctrl.set_torque_command([0.0] * 7)
+        ctrl.step()
+    polled = [c for c in sdk.calls[before:]
+              if c in ("get_system_error_count", "get_quick_status")]
+    assert polled == []
+    ctrl.disable()
+    before = len(sdk.calls)
+    for _ in range(30):
+        ctrl.step()
+    assert "get_system_error_count" in sdk.calls[before:]      # polls again when off

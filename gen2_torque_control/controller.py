@@ -241,8 +241,11 @@ class ControllerConfig:
     # read the firmware's gravity-torque estimate.
     mode_check_every: int = 10
     gravity_estimate_every: int = 10
-    # Every Nth control tick (100 = 1 s), in any mode: log new entries in
-    # the arm's own error log and changes in its QuickStatus flags. 0: off.
+    # Every Nth control tick (100 = 1 s), while torque mode is off: log new
+    # entries in the arm's own error log and changes in its QuickStatus
+    # flags. Not in torque mode: each read takes ~10 ms on arm -0, so a poll
+    # stretched that tick to ~22 ms; the drop-out snapshot and the full-log
+    # comparison after it cover torque mode. 0: off.
     firmware_check_every: int = 100
     # Every Nth tick (100: 1 Hz), read actuator temperatures, motor currents
     # and base voltage/current for the diagnostics topic and drop-out
@@ -1086,7 +1089,7 @@ class Gen2Controller:
                     # Before _force_disable switches to position mode, so the
                     # status flags still show the state the firmware dropped in.
                     fw_snapshot = self._fw.snapshot(sdk)
-                elif (self._cfg.firmware_check_every > 0
+                elif (mode is not Mode.TORQUE and self._cfg.firmware_check_every > 0
                       and self._tick % self._cfg.firmware_check_every == 0):
                     fw_errors, fw_changes = self._fw.poll(sdk)
                 if (self._diagnostics_ok and self._cfg.diagnostics_every > 0
