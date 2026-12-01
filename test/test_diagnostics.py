@@ -115,3 +115,24 @@ def test_zero_without_temps_or_warning_off():
     sdk.temps = [60.0] * 7
     ctrl.step()
     assert ctrl.zero_temp_drift() is None
+
+
+def test_drop_message_logs_joint_angles_and_followup(monkeypatch):
+    import time as _t
+    import gen2_torque_control.controller as c
+    monkeypatch.setattr(c, "DROP_FOLLOWUP_SEC", 0.1)
+    ctrl, sdk, _, log = _make(mode_check_every=1, auto_reenable_per_min=0)
+    sdk.position = [156.0, 153.0, 260.0, 229.0, 337.0, 164.0, 299.0]
+    assert ctrl.enable()[0]
+    ctrl.step()                                  # still in torque mode
+    sdk.position = [156.0, 152.0, 260.0, 229.0, 337.0, 164.0, 299.0]
+    sdk.torque_mode = 0
+    ctrl.step()                                  # drop-out detected
+    drop = [m for lvl, m in log.lines if "left torque mode" in m][-1]
+    assert "Joint angles (deg): [156.0, 152.0," in drop
+    assert "still in torque mode" in drop and "[156.0, 153.0," in drop
+    sdk.position = [156.0, 147.0, 260.0, 229.0, 337.0, 164.0, 299.0]   # sags on
+    ctrl.step()
+    _t.sleep(0.3)
+    follow = [m for lvl, m in log.lines if lvl == "warn" and "after the drop-out" in m]
+    assert follow and "joint 2 6.0 deg" in follow[-1] and "[156.0, 147.0," in follow[-1]

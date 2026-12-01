@@ -397,6 +397,7 @@ def _firmware_drop(ctrl, sdk, held_sec=5.0):
     sdk.torque_mode = 0
     ctrl.set_torque_command([0.0] * 7)
     ctrl.step()
+    settled_history(ctrl, sdk.position)          # the arm comes to rest where it dropped
 
 
 def _wait(pred, timeout=1.0):
@@ -453,3 +454,31 @@ def test_auto_reenable_cancelled_by_disable_or_off():
     assert not ctrl.enabled
     with pytest.raises(ValueError):
         ControllerConfig(auto_reenable_per_min=-1).validate()
+
+
+def test_auto_reenable_refused_after_large_move(monkeypatch):
+    ctrl, sdk, _, _, _ = make(mode_check_every=1, auto_reenable_delay_sec=0.0)
+    assert ctrl.enable()[0]
+    ctrl._enabled_at = time.perf_counter() - 5.0
+    sdk.torque_mode = 0
+    ctrl.step()                                   # drop at the current pose
+    sagged = list(sdk.position)
+    sagged[1] -= 6.0                              # joint 2 fell 6 deg
+    settled_history(ctrl, sagged)
+    time.sleep(0.2)
+    assert not ctrl.enabled
+    assert any("joint 2 moved 6.0 deg" in m for _, m in ctrl._log.lines)
+
+
+def test_auto_reenable_waits_for_rest_then_gives_up(monkeypatch):
+    import gen2_torque_control.controller as c
+    monkeypatch.setattr(c, "AUTO_REENABLE_SETTLE_TIMEOUT_SEC", 0.3)
+    ctrl, sdk, _, _, _ = make(mode_check_every=1, auto_reenable_delay_sec=0.0)
+    assert ctrl.enable()[0]
+    ctrl._enabled_at = time.perf_counter() - 5.0
+    sdk.torque_mode = 0
+    ctrl.step()
+    settled_history(ctrl, sdk.position, vel=[0, 2.0, 0, 0, 0, 0, 0])   # still swinging
+    time.sleep(0.5)
+    assert not ctrl.enabled
+    assert any("didn't come to rest" in m for _, m in ctrl._log.lines)

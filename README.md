@@ -57,7 +57,8 @@ ROS 2 joint-torque bridge for the Kinova Gen2 JACO (`j2s7s300`, USB)
 - `enable_mismatch_limit_nm`: 2.0. Enable is refused if any joint's torque sensor is further than this from the firmware's gravity estimate, averaged over 5 reads after the payload is set. `0` turns the check off.
   - The firmware itself rejects torque mode at about 2 N·m and drops back out within 0.1 s. In arm -0's bags, 38 of 98 drop-outs were this, almost all on joint 4 near its sensor-ripple troughs (about 60/150/240/330°; 326–327° most often, next to the 330° limit).
   - The refusal names the joint; move it 10–20° and enable again. Every `ENABLED` line logs the largest mismatch, to refine the limit.
-- `auto_reenable_per_min`: 2. After the firmware drops torque mode on its own (see "Open issue" below), the bridge re-enables after `auto_reenable_delay_sec` (1.0) — at most this many times in any 60 s. A further drop within the minute stays disabled and says so. `0` turns it off (required for `dropout_test.py`).
+- `auto_reenable_per_min`: 2. After the firmware drops torque mode on its own (see "Open issue" below), the bridge re-enables once the arm is at rest — at most this many times in any 60 s. A further drop within the minute stays disabled and says so. `0` turns it off (required for `dropout_test.py`).
+  - It waits at least `auto_reenable_delay_sec` (1.0), then for every joint to stay under 0.5°/s for 1 s. It gives up if that takes more than 5 s, or if any joint has moved more than 3° since the drop; on 2026-12-01 the arm fell several inches at a drop-out, and a fixed 1 s wait found it still moving.
   - Never for a watchdog trip, an SDK error, a user disable (which also cancels a pending re-enable), or a drop within 1 s of enabling (the firmware rejecting that pose).
   - It goes through the normal enable, so every enable check still applies, and the status topic shows `DISABLED` then `ENABLED` again. springcontroller's hold springs re-anchor at each re-enable, so the hold point follows the roughly 0.5° sag of each drop.
 - `zero_temp_warn_c`: 10.0. `zero_torque_sensors` records the actuator temperatures (from the diagnostics read), and the bridge warns once a minute, and in the `ENABLED` line, while any joint is more than this many °C from its temperature at zeroing. `0` turns it off.
@@ -364,6 +365,8 @@ python3 tools/dropout_test.py --label prot0_hold6 --log ~/sandbox/src/gen2_torqu
 ## Open issue: random torque drop-outs
 
 On arm -0 the firmware leaves torque mode on its own (`GetTrajectoryTorqueMode = 0`) at random times, with the arm still and our commands arriving on time. The cause is unknown. Until it's found, the bridge re-enables automatically (`auto_reenable_per_min`, below), and each drop costs a sag of about 0.5° on joint 2 while the arm is in position mode.
+
+Each drop-out message gives the actuator temperatures and the joint angles at detection and at the last check still in torque mode (up to 0.1 s earlier). A warning 2 s later gives where the arm ended up and its largest joint change: usually 0.5–1° on joint 2, but on 2026-12-01 the arm fell several inches.
 
 There are two kinds of drop-out, and only one of them is open:
 - **Enable refusals (understood, handled).** Torque drops within about 0.1 s of enabling because a joint's sensor is about 2 N·m or more from the firmware's gravity estimate, mostly joint 4 near its ripple trough at about 327°. With the fitted payload this is rare, and `enable_mismatch_limit_nm` refuses those enables with a message instead. The firmware's cut-off is fuzzy: one enable at 1.64 N·m on joint 2 dropped once.

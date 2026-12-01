@@ -143,6 +143,16 @@ J4_RIPPLE_TROUGHS_DEG = (60, 150, 240, 330)
 
 AUTO_REENABLE_WINDOW_SEC = 60.0
 AUTO_REENABLE_MIN_HELD_SEC = 1.0    # shorter: the firmware rejected the pose -- don't retry
+# Before an automatic re-enable the arm must have been still for
+# AUTO_REENABLE_STILL_SEC (every joint under AUTO_REENABLE_STILL_DEG_S) within
+# AUTO_REENABLE_SETTLE_TIMEOUT_SEC of the drop, and no joint may have moved more
+# than AUTO_REENABLE_MAX_MOVE_DEG since the drop (on 2026-12-01 the arm fell
+# several inches at a drop-out and the 1 s re-enable found it still moving).
+DROP_FOLLOWUP_SEC = 2.0              # log the pose again this long after a drop-out
+AUTO_REENABLE_STILL_SEC = 1.0
+AUTO_REENABLE_STILL_DEG_S = 0.5
+AUTO_REENABLE_SETTLE_TIMEOUT_SEC = 5.0
+AUTO_REENABLE_MAX_MOVE_DEG = 3.0
 ZERO_TEMP_MAX_AGE_SEC = 5.0          # diagnostics older than this don't count at zeroing
 ZERO_TEMP_WARN_INTERVAL_SEC = 60.0
 
@@ -425,6 +435,8 @@ class Gen2Controller:
         # generation counter: disable()/shutdown bump it to cancel a pending one.
         self._auto_reenables: collections.deque = collections.deque()
         self._auto_reenable_gen = 0
+        # (perf_counter, pose) at the last GetTrajectoryTorqueMode read that said 1.
+        self._last_torque_ok: Optional[tuple[float, list]] = None
         self._diagnostics_ok = True
         # (t, pos_deg, vel_deg_s, effort_nm) for the settle check; a little
         # more than SETTLE_SEC at the control rate.
@@ -874,7 +886,7 @@ class Gen2Controller:
         self._restore_position_mode()
         self._on_status(False)
 
-    def _schedule_auto_reenable(self, held_sec: float) -> None:
+    def _schedule_auto_reenable(self, held_sec: float, drop_pose: Sequence[float]) -> None:
         """After a firmware drop-out: re-enable in auto_reenable_delay_sec on a
         timer thread (enable() takes up to torque_mode_confirm_sec, too long to
         block the control loop), unless that would exceed
@@ -906,17 +918,75 @@ class Gen2Controller:
                 "once the arm is ready.")
             return
         self._log.warn(
-            f"Re-enabling torque automatically in {self._cfg.auto_reenable_delay_sec:.1f} s "
-            f"({count} of {n} allowed per minute).")
-        timer = threading.Timer(self._cfg.auto_reenable_delay_sec, self._auto_reenable, (gen,))
-        timer.daemon = True
-        timer.start()
+            f"Will re-enable torque automatically once the arm is at rest, after at least "
+            f"{self._cfg.auto_reenable_delay_sec:.1f} s ({count} of {n} allowed per minute).")
+        threading.Thread(target=self._auto_reenable, args=(gen, list(drop_pose)),
+                         daemon=True, name="gen2_auto_reenable").start()
 
-    def _auto_reenable(self, gen: int) -> None:
+    def _log_after_drop(self, drop_pose: list) -> None:
+        """DROP_FOLLOWUP_SEC after a drop-out, log where the arm ended up --
+        the drop-out message is written within 0.1 s, before any sag is over."""
+        if self._stop_event.wait(DROP_FOLLOWUP_SEC):
+            return
         with self._state_lock:
-            if (gen != self._auto_reenable_gen or self._stop_event.is_set()
-                    or self._mode is not Mode.IDLE):
-                return                            # disabled, shut down or re-enabled since
+            pos = self._last_position_deg
+        if pos is None:
+            return
+        joint, moved = self._moved_since(drop_pose, pos)
+        self._log.warn(
+            f"{DROP_FOLLOWUP_SEC:.0f} s after the drop-out: joint angles (deg) "
+            f"{[round(p, 1) for p in pos]}; largest change since the last torque-mode "
+            f"check: joint {joint} {moved:.1f} deg.")
+
+    def _moved_since(self, drop_pose: Sequence[float],
+                     pos: Sequence[float]) -> tuple[int, float]:
+        """(1-based joint, deg) of the largest move from drop_pose to pos."""
+        cont = set(self._cfg.continuous_joints)
+        d = [abs(wrap_deg(p - q)) if i in cont else abs(p - q)
+             for i, (p, q) in enumerate(zip(pos, drop_pose))]
+        j = max(range(len(d)), key=d.__getitem__)
+        return j + 1, d[j]
+
+    def _auto_reenable(self, gen: int, drop_pose: list) -> None:
+        """Wait auto_reenable_delay_sec, then for the arm to be still; re-enable
+        only if it hasn't moved more than AUTO_REENABLE_MAX_MOVE_DEG since the
+        drop. Gives up (and says why) otherwise."""
+        def cancelled() -> bool:
+            with self._state_lock:
+                return (gen != self._auto_reenable_gen or self._stop_event.is_set()
+                        or self._mode is not Mode.IDLE)
+        start = time.perf_counter()
+        if self._stop_event.wait(self._cfg.auto_reenable_delay_sec) or cancelled():
+            return
+        while True:
+            if cancelled():
+                return
+            with self._state_lock:
+                recent = list(self._recent)
+            now = time.perf_counter()
+            if recent:
+                joint, moved = self._moved_since(drop_pose, recent[-1][1])
+                if moved > AUTO_REENABLE_MAX_MOVE_DEG:
+                    self._log.error(
+                        f"Not re-enabling automatically: joint {joint} moved {moved:.1f} deg "
+                        f"after the drop-out (limit {AUTO_REENABLE_MAX_MOVE_DEG:.0f}). Check the "
+                        "arm and enable manually.")
+                    return
+                window = [r for r in recent if now - r[0] <= AUTO_REENABLE_STILL_SEC]
+                long_enough = recent[0][0] <= now - AUTO_REENABLE_STILL_SEC
+                if long_enough and window and all(
+                        abs(v) < AUTO_REENABLE_STILL_DEG_S for r in window for v in r[2]):
+                    break
+            if now - start > AUTO_REENABLE_SETTLE_TIMEOUT_SEC:
+                self._log.error(
+                    "Not re-enabling automatically: the arm didn't come to rest within "
+                    f"{AUTO_REENABLE_SETTLE_TIMEOUT_SEC:.0f} s of the drop-out. Enable manually.")
+                return
+            if self._stop_event.wait(0.05):
+                return
+        self._log.info(
+            f"Arm at rest {now - start:.1f} s after the drop-out; largest move since: "
+            f"joint {joint} {moved:.1f} deg. Re-enabling.")
         self.enable()                             # logs its own outcome
 
     # ── Control loop ──────────────────────────────────────────────────────────
@@ -997,6 +1067,8 @@ class Gen2Controller:
             return
         self._consecutive_sdk_errors = 0
 
+        if firmware_mode == 1:
+            self._last_torque_ok = (time.perf_counter(), list(pos))
         if firmware_mode is not None and firmware_mode != 1:
             since = (time.perf_counter() - self._enabled_at
                      if self._enabled_at is not None else float("nan"))
@@ -1004,11 +1076,22 @@ class Gen2Controller:
             temps = (f" Last actuator temps (C): "
                      f"{[round(t, 1) for t in diag['actuator_temp_c']]}, read "
                      f"{time.time() - diag['time']:.1f}s before." if diag else "")
+            angles = f" Joint angles (deg): {[round(p, 1) for p in pos]}"
+            if self._last_torque_ok is not None:
+                t_ok, pose_ok = self._last_torque_ok
+                angles += (f"; at the last check still in torque mode, "
+                           f"{time.perf_counter() - t_ok:.2f}s before: "
+                           f"{[round(p, 1) for p in pose_ok]}")
             self._force_disable(
                 f"The arm left torque mode on its own {since:.2f}s after enable "
-                f"(GetTrajectoryTorqueMode = {firmware_mode}).{temps}")
+                f"(GetTrajectoryTorqueMode = {firmware_mode}).{temps}{angles}.")
             mode = Mode.IDLE
-            self._schedule_auto_reenable(since)
+            drop_pose = (self._last_torque_ok[1] if self._last_torque_ok is not None
+                         else list(pos))
+            self._last_torque_ok = None
+            threading.Thread(target=self._log_after_drop, args=(drop_pose,),
+                             daemon=True, name="gen2_drop_followup").start()
+            self._schedule_auto_reenable(since, pos)
 
         self._update_silent_joints(pos, vel, eff)
         with self._state_lock:
