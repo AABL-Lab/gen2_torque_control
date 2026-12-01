@@ -41,7 +41,7 @@ def test_connect_reports_existing_log_without_flagging_it_new():
     sdk.error_log = [(9, [1]), (14, [3, 4])]
     assert ctrl._connect()
     info = log.text("info")
-    assert "Firmware error log holds 2 entries" in info and "current_Actuators" in info
+    assert "Firmware error log holds 2 entries" in info
     ctrl.step()
     for _ in range(100):
         ctrl.step()
@@ -104,7 +104,7 @@ def test_monitor_survives_sdk_failures():
 
 
 def test_connect_summarizes_whole_log_by_type():
-    ctrl, sdk, log = make()
+    ctrl, sdk, log = make(firmware_full_log=True)
     sdk.error_log = [(17, [1])] * 4 + [(9, [7])]                # mostly END markers
     assert ctrl._connect()
     info = log.text("info")
@@ -116,7 +116,8 @@ def test_drop_followup_finds_overwritten_entry_in_full_log(monkeypatch):
     import time
     import gen2_torque_control.controller as c
     monkeypatch.setattr(c, "DROP_FOLLOWUP_SEC", 0.05)
-    ctrl, sdk, log = make(firmware_check_every=0, mode_check_every=1, auto_reenable_per_min=0)
+    ctrl, sdk, log = make(firmware_check_every=0, mode_check_every=1, auto_reenable_per_min=0,
+                          firmware_full_log=True)
     sdk.error_log = [(17, [1]), (17, [2]), (17, [3])]           # full: count stays 3
     assert ctrl._connect()
     ctrl.set_torque_command([0.0] * 7)
@@ -150,3 +151,23 @@ def test_no_firmware_poll_while_in_torque_mode():
     for _ in range(30):
         ctrl.step()
     assert "get_system_error_count" in sdk.calls[before:]      # polls again when off
+
+
+def test_full_log_off_by_default(monkeypatch):
+    import time
+    import gen2_torque_control.controller as c
+    monkeypatch.setattr(c, "DROP_FOLLOWUP_SEC", 0.05)
+    ctrl, sdk, log = make(firmware_check_every=0, mode_check_every=1, auto_reenable_per_min=0)
+    sdk.error_log = [(17, [1])] * 3
+    assert ctrl._connect()
+    assert not any(c.startswith("get_system_error(") for c in sdk.calls)
+    assert "by type" not in log.text("info")
+    ctrl.set_torque_command([0.0] * 7)
+    ctrl.step()
+    assert ctrl.enable()[0]
+    sdk.torque_mode = 0
+    ctrl.set_torque_command([0.0] * 7)
+    ctrl.step()
+    time.sleep(0.2)
+    assert "Firmware error log after the drop-out" not in log.text("warn")
+    assert not any(c.startswith("get_system_error(") for c in sdk.calls)

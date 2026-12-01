@@ -247,6 +247,12 @@ class ControllerConfig:
     # stretched that tick to ~22 ms; the drop-out snapshot and the full-log
     # comparison after it cover torque mode. 0: off.
     firmware_check_every: int = 100
+    # Read the whole firmware error log at connect and compare it 2 s after
+    # each drop-out. Off by default: on arm -0 every entry is an
+    # errorLogger_END marker and ~140 of 250 change within minutes regardless
+    # (2026-12-01), and the 250 reads (~2.5 s) slowed the control loop to a
+    # 40 ms tick just after an automatic re-enable.
+    firmware_full_log: bool = False
     # Every Nth tick (100: 1 Hz), read actuator temperatures, motor currents
     # and base voltage/current for the diagnostics topic and drop-out
     # messages. 0: off.
@@ -737,7 +743,7 @@ class Gen2Controller:
                 sdk.start_control_api()
                 for line in self._fw.baseline(sdk, show_last=0):
                     self._log.info(line)
-                if self._fw.error_count is not None:
+                if self._cfg.firmware_full_log and self._fw.error_count is not None:
                     for line in self._fw.summarize_all(self._fw.error_count,
                                                        sdk.get_system_error):
                         self._log.info(line)
@@ -955,6 +961,8 @@ class Gen2Controller:
         # Every error-log entry against the copy read at connect: the log is
         # full on arm -0, so new errors needn't change its count. One entry
         # per lock hold, so the control loop (maybe already re-enabled) runs on.
+        if not self._cfg.firmware_full_log:
+            return
         try:
             count = self._locked_sdk(lambda sdk: sdk.get_system_error_count())
             lines = self._fw.diff_all(

@@ -103,6 +103,7 @@ class Gen2TorqueControlNode(Node):
         self.declare_parameter("ignore_silent_joints", [-1])
         self.declare_parameter("velocity_scale", _DEFAULTS.velocity_scale)
         self.declare_parameter("firmware_check_every", _DEFAULTS.firmware_check_every)
+        self.declare_parameter("firmware_full_log", _DEFAULTS.firmware_full_log)
         # Angle-indexed torque offsets (torque_correction.py): a path, or a
         # file name in this package's config/. "": none.
         self.declare_parameter("torque_correction_file", _DEFAULTS.torque_correction_file)
@@ -152,6 +153,7 @@ class Gen2TorqueControlNode(Node):
             ignore_silent_joints=[j for j in p("ignore_silent_joints") if j >= 0],
             velocity_scale=p("velocity_scale"),
             firmware_check_every=p("firmware_check_every"),
+            firmware_full_log=bool(p("firmware_full_log")),
             torque_correction_file=(resolve_table_path(p("torque_correction_file"))
                                     if p("torque_correction_file") else ""),
             torque_correction_scale=float(p("torque_correction_scale")),

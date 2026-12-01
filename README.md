@@ -196,13 +196,7 @@ Kinova's GUI tool (firmware updates, arm type, factory reset) only supports Ubun
 The node also logs the arm firmware's own view, via `firmware_diag.py`:
 
 - **At connect:** how many entries the arm's error log (kept in its flash)
-  holds, a count by type, and every entry that isn't Kinova's
-  `errorLogger_END` marker (first 10). The whole log is read and kept for
-  comparison.
-  - Arm -0's log is full at 250 entries, almost all `errorLogger_END`
-    (firmware 0x60205). A full log may be a ring, where new errors overwrite
-    old slots without the count changing, so the highest indices aren't
-    necessarily the newest.
+  holds.
 - **Every second while torque mode is off** (`firmware_check_every`, in control ticks;
   0 = off):
   - each *new* error-log entry, as a warning (`Firmware error log: #N
@@ -211,15 +205,20 @@ The node also logs the arm firmware's own view, via `firmware_diag.py`:
     `TorqueSensorsStatus`, `CartesianFaultState`, ...).
   - Not while torque mode is on: each firmware read takes about 10 ms on
     arm -0, so a poll stretched that control tick to about 22 ms. The
-    drop-out snapshot and the full-log comparison cover torque mode.
+    drop-out snapshot covers torque mode.
 - **When the arm leaves torque mode on its own:** a snapshot taken *before*
   the node switches back to position mode. It contains the status flags,
   supply voltage and current, the 7 actuator temperatures, and the error
   log's entry count.
-- **2 s after a drop-out:** every error-log entry is read again and compared
-  with the copy from connect, and any entry that changed or is new is logged
-  (`Firmware error log after the drop-out: ...`). It takes the SDK lock one
-  entry at a time, so the control loop keeps running.
+- **Whole-log read (`firmware_full_log`, default off):** at connect, a count
+  by type and every entry that isn't Kinova's `errorLogger_END` marker; 2 s
+  after each drop-out, every entry that changed since connect. It takes the
+  SDK lock one entry at a time.
+  - Off by default because on arm -0 it says nothing: the log is full at 250
+    entries, all `errorLogger_END` (firmware 0x60205), and about 140 of them
+    change within minutes whether or not the arm drops out (`lifetime` and one
+    data word). The 250 reads take about 2.5 s, and right after an automatic
+    re-enable they stretched a control tick to 40 ms (2026-12-01).
 
 All of it goes to the normal log, so `/rosout` in the rosbags captures it.
 Error types are Kinova's `errorLoggerType` (actuator/finger temperature,
