@@ -54,12 +54,82 @@ def describe_sensors(info: dict) -> str:
             f"{temps}; accel (g) [{ax:.2f}, {ay:.2f}, {az:.2f}]")
 
 
+def entry_signature(err) -> tuple:
+    """Everything in an error-log entry, for spotting entries that changed."""
+    n = max(0, min(int(err.DataCount), len(err.Data)))
+    return (int(err.ErrorType), int(err.FirmwareVersion), int(err.KeosVersion),
+            int(err.SystemTime), tuple(bool(b) for b in err.LayerErrorStatus),
+            int(err.LifeTime), n, tuple(int(err.Data[i]) for i in range(n)))
+
+
+# The END marker is what fills arm -0's (full, 250-entry) log; anything else is listed.
+UNREMARKABLE_TYPES = {"errorLogger_END"}
+MAX_LISTED = 10
+
+
 class FirmwareMonitor:
-    """Tracks the firmware error log and status flags between polls."""
+    """Tracks the firmware error log and status flags between polls.
+
+    Arm -0's log is full (250 entries), so new errors may overwrite old
+    slots without the count changing. read_all/diff_all compare every
+    entry instead; the caller passes a read_one that takes the SDK lock per
+    entry, so the control loop keeps running in between."""
 
     def __init__(self) -> None:
         self.error_count: Optional[int] = None
         self.status: Optional[dict] = None
+        self.entries: Optional[list] = None      # [(signature, err)] from the last full read
+
+    @staticmethod
+    def read_all(count: int, read_one) -> list:
+        out = []
+        for i in range(count):
+            try:
+                err = read_one(i)
+                out.append((entry_signature(err), err))
+            except Exception as exc:
+                out.append((("unreadable", str(exc)), None))
+        return out
+
+    def summarize_all(self, count: int, read_one) -> list[str]:
+        """At connect: read every entry, remember them, and summarize."""
+        self.entries = self.read_all(count, read_one)
+        if not self.entries:
+            return []
+        types: dict = {}
+        notable = []
+        for i, (sig, err) in enumerate(self.entries):
+            name = "unreadable" if err is None else error_type_name(int(err.ErrorType))
+            types[name] = types.get(name, 0) + 1
+            if err is not None and name not in UNREMARKABLE_TYPES:
+                notable.append(describe_error(i, err))
+        lines = ["Firmware error log by type: "
+                 + ", ".join(f"{k} {v}" for k, v in sorted(types.items(), key=lambda kv: -kv[1]))]
+        if notable:
+            lines.append(f"Error-log entries other than {', '.join(sorted(UNREMARKABLE_TYPES))} "
+                         f"({len(notable)}; first {min(len(notable), MAX_LISTED)}):")
+            lines += ["  " + t for t in notable[:MAX_LISTED]]
+        return lines
+
+    def diff_all(self, count: int, read_one) -> list[str]:
+        """Re-read every entry; describe those that changed or are new since
+        the last full read. Updates the stored copy."""
+        now = self.read_all(count, read_one)
+        if self.entries is None:
+            self.entries = now
+            return [f"error log: {count} entries (no earlier full read to compare with)"]
+        changed = [i for i, (sig, _) in enumerate(now)
+                   if i >= len(self.entries) or self.entries[i][0] != sig]
+        self.entries = now
+        if not changed:
+            return [f"error log: no entry changed ({count} entries)"]
+        lines = [f"error log: {len(changed)} entr{'y' if len(changed) == 1 else 'ies'} changed "
+                 f"of {count}" + (f"; first {MAX_LISTED}:" if len(changed) > MAX_LISTED else ":")]
+        for i in changed[:MAX_LISTED]:
+            err = now[i][1]
+            lines.append("  " + (describe_error(i, err) if err is not None
+                                 else f"#{i} unreadable: {now[i][0][1]}"))
+        return lines
 
     def baseline(self, sdk, show_last: int = 3) -> list[str]:
         """At connect: remember where the error log ends; report its size and
@@ -116,9 +186,8 @@ class FirmwareMonitor:
             count = sdk.get_system_error_count()
             new = count - self.error_count if self.error_count is not None else None
             lines.append(f"error log: {count} entries"
-                         + (f", {new} new since the last check" if new is not None else ""))
-            for i in range(max(0, count - show_last), count):
-                lines.append("  " + self._entry(sdk, i))
+                         + (f", {new} new since the last check" if new is not None else "")
+                         + "; every entry is compared 2 s after the drop-out")
             self.error_count = count
         except Exception as exc:
             lines.append(f"error log unreadable: {exc}")

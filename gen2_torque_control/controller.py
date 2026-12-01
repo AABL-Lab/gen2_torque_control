@@ -732,8 +732,12 @@ class Gen2Controller:
                 sdk.start_control_api()
                 sdk.stop_control_api()
                 sdk.start_control_api()
-                for line in self._fw.baseline(sdk):
+                for line in self._fw.baseline(sdk, show_last=0):
                     self._log.info(line)
+                if self._fw.error_count is not None:
+                    for line in self._fw.summarize_all(self._fw.error_count,
+                                                       sdk.get_system_error):
+                        self._log.info(line)
                 self._connected = True
                 self._ever_connected = True
                 self._disconnected_since = None
@@ -945,6 +949,25 @@ class Gen2Controller:
             f"{DROP_FOLLOWUP_SEC:.0f} s after the drop-out: joint angles (deg) "
             f"{[round(p, 1) for p in pos]}; largest change since the last torque-mode "
             f"check: joint {joint} {moved:.1f} deg.")
+        # Every error-log entry against the copy read at connect: the log is
+        # full on arm -0, so new errors needn't change its count. One entry
+        # per lock hold, so the control loop (maybe already re-enabled) runs on.
+        try:
+            count = self._locked_sdk(lambda sdk: sdk.get_system_error_count())
+            lines = self._fw.diff_all(
+                count, lambda i: self._locked_sdk(lambda sdk: sdk.get_system_error(i)))
+        except Exception as exc:
+            lines = [f"error log unreadable after the drop-out: {exc}"]
+        self._log.warn("Firmware error log after the drop-out:\n  " + "\n  ".join(lines))
+
+    def _locked_sdk(self, fn):
+        """fn(sdk) under the SDK lock, from a helper thread; raises if busy."""
+        if self._sdk is None or not self._sdk_lock.acquire(timeout=LOCK_TIMEOUT_SEC):
+            raise RuntimeError("SDK lock busy or no SDK")
+        try:
+            return fn(self._sdk)
+        finally:
+            self._sdk_lock.release()
 
     def _moved_since(self, drop_pose: Sequence[float],
                      pos: Sequence[float]) -> tuple[int, float]:

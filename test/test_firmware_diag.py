@@ -87,7 +87,7 @@ def test_torque_drop_logs_firmware_snapshot_before_position_mode():
     assert ctrl._mode is Mode.IDLE
     err = log.text("error")
     assert "Firmware state when it left torque mode" in err
-    assert "current_Actuators" in err and "supply 24.0 V" in err and "1 new" in err
+    assert "supply 24.0 V" in err and "1 new" in err
     calls = sdk.calls[calls_before:]
     # snapshot taken before switching back to position mode
     assert calls.index("get_sensors_info") < calls.index("switch_trajectory_torque(False)")
@@ -101,3 +101,32 @@ def test_monitor_survives_sdk_failures():
     errors, changes = mon.poll(sdk)
     assert "unreadable" in errors[0] and "unreadable" in changes[0]
     assert all("unreadable" in line for line in mon.snapshot(sdk))
+
+
+def test_connect_summarizes_whole_log_by_type():
+    ctrl, sdk, log = make()
+    sdk.error_log = [(17, [1])] * 4 + [(9, [7])]                # mostly END markers
+    assert ctrl._connect()
+    info = log.text("info")
+    assert "by type: errorLogger_END 4, voltage 1" in info
+    assert "#4 voltage" in info and "#0 errorLogger_END" not in info
+
+
+def test_drop_followup_finds_overwritten_entry_in_full_log(monkeypatch):
+    import time
+    import gen2_torque_control.controller as c
+    monkeypatch.setattr(c, "DROP_FOLLOWUP_SEC", 0.05)
+    ctrl, sdk, log = make(firmware_check_every=0, mode_check_every=1, auto_reenable_per_min=0)
+    sdk.error_log = [(17, [1]), (17, [2]), (17, [3])]           # full: count stays 3
+    assert ctrl._connect()
+    ctrl.set_torque_command([0.0] * 7)
+    ctrl.step()
+    assert ctrl.enable()[0]
+    sdk.error_log[1] = (14, [2, 5])                             # overwritten in place
+    sdk.torque_mode = 0
+    ctrl.set_torque_command([0.0] * 7)
+    ctrl.step()
+    time.sleep(0.3)
+    warn = log.text("warn")
+    assert "Firmware error log after the drop-out" in warn
+    assert "1 entry changed of 3" in warn and "#1 current_Actuators" in warn

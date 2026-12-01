@@ -134,5 +134,5 @@ def test_drop_message_logs_joint_angles_and_followup(monkeypatch):
     sdk.position = [156.0, 147.0, 260.0, 229.0, 337.0, 164.0, 299.0]   # sags on
     ctrl.step()
     _t.sleep(0.3)
-    follow = [m for lvl, m in log.lines if lvl == "warn" and "after the drop-out" in m]
+    follow = [m for lvl, m in log.lines if lvl == "warn" and "after the drop-out: joint angles" in m]
     assert follow and "joint 2 6.0 deg" in follow[-1] and "[156.0, 147.0," in follow[-1]
