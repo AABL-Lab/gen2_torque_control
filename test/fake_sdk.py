@@ -1,7 +1,7 @@
 """In-memory stand-in for kinova_sdk.KinovaSdk, recording every call."""
 
 from gen2_torque_control.kinova_sdk import (
-    KinovaSdkError, QuickStatus, SensorsInfo, SPHERICAL_7DOF_SERVICE, SystemError,
+    KinovaSdkError, QuickStatus, SPHERICAL_7DOF_SERVICE, SystemError,
 )
 
 
@@ -19,6 +19,8 @@ class FakeSdk:
         self.velocity = [0.0] * 7
         self.force = [0.0] * 7
         self.gravity = [0.0] * 7
+        self.current = [0.0] * 7
+        self.temps = [30.0] * 7
         self.last_torque_cmd = None
         self.fail: set[str] = set()       # method names that raise
         self.refuse_torque_mode = False   # SwitchTrajectoryTorque accepted, mode stays 0
@@ -29,7 +31,6 @@ class FakeSdk:
         self.error_log: list[tuple[int, list[int]]] = []
         self.status_fields: dict[str, int] = {}
         self.voltage = 24.0
-        self.actuator_temps = [30.0] * 7
 
     def _rec(self, name: str) -> None:
         self.calls.append(name)
@@ -64,14 +65,6 @@ class FakeSdk:
         for name, value in self.status_fields.items():
             setattr(status, name, value)
         return status
-
-    def get_sensors_info(self):
-        self._rec("get_sensors_info")
-        info = SensorsInfo()
-        info.Voltage = self.voltage
-        for i, t in enumerate(self.actuator_temps):
-            setattr(info, f"ActuatorTemp{i + 1}", t)
-        return info
 
     def get_system_error_count(self):
         self._rec("get_system_error_count")
@@ -132,6 +125,15 @@ class FakeSdk:
     def get_angular_torque_gravity_estimation(self):
         self._rec("get_angular_torque_gravity_estimation")
         return list(self.gravity)
+
+    def get_angular_current(self):
+        self._rec("get_angular_current")
+        return list(self.current)
+
+    def get_sensors_info(self):
+        self._rec("get_sensors_info")
+        return {"voltage_v": self.voltage, "current_a": 0.5, "accel": [0.0, 0.0, -1.0],
+                "actuator_temp_c": list(self.temps), "finger_temp_c": [0.0] * 3}
 
     def send_angular_position(self, target, s1, s2):
         self._rec("send_angular_position")

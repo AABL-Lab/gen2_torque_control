@@ -18,6 +18,14 @@ Mirrors gen3_torque_control's safety structure, adapted to the Gen2 SDK:
 * SetTorqueInactivityType(0): if commands stop for 250 ms the firmware
   itself falls back to position mode -- a backstop under this module's own
   cmd_timeout_sec watchdog.
+* Optional per-joint torque correction (torque_correction.py): an
+  angle-indexed offset added to the command in torque mode, to cancel a
+  joint's angle-dependent torque-sensor error (joint 4's 90-deg ripple on
+  arm -0). Off unless torque_correction_file is set.
+* Optional gravity correction (gravity_correction.py): a pinocchio-model
+  torque added in torque mode to correct the firmware's own gravity model
+  without changing it. Off unless gravity_correction_file is set; refuses to
+  start if gravity_payload differs from the payload it was fitted for.
 * The firmware can also leave torque mode on its own (the safety-factor
   velocity threshold). GetTrajectoryTorqueMode is polled while enabled so
   the published status never says ENABLED when the arm isn't in torque mode.
@@ -42,6 +50,8 @@ from gen2_torque_control.kinova_sdk import (
     KinovaSdkError, KinovaSdkLoadError, ROBOT_TYPE_NAMES, SPHERICAL_7DOF_SERVICE,
 )
 from gen2_torque_control.firmware_diag import FirmwareMonitor
+from gen2_torque_control.gravity_correction import GravityCorrection, load_gravity_correction
+from gen2_torque_control.torque_correction import TorqueCorrection, load_table_file
 from gen2_torque_control.torque_switch import TorqueSetup, configure, switch_and_confirm
 
 # Bound on waiting for _sdk_lock from anything on the disable/shutdown/
@@ -126,6 +136,48 @@ TORQUE_CONTROL_TYPES = {
     "impedance_cartesian": IMPEDANCECARTESIAN,
 }
 GRAVITY_TYPES = ("unchanged", "optimal", "manual")
+MAX_CORRECTION_SCALE = 1.5
+ENABLE_MISMATCH_SAMPLES = 5
+# Arm -0's joint 4 sensor ripple (90 deg period) is most negative near these.
+J4_RIPPLE_TROUGHS_DEG = (60, 150, 240, 330)
+
+
+AUTO_REENABLE_WINDOW_SEC = 60.0
+AUTO_REENABLE_MIN_HELD_SEC = 1.0    # shorter: the firmware rejected the pose -- don't retry
+# Before an automatic re-enable the arm must have been still for
+# AUTO_REENABLE_STILL_SEC (every joint under AUTO_REENABLE_STILL_DEG_S) within
+# AUTO_REENABLE_SETTLE_TIMEOUT_SEC of the drop, and no joint may have moved more
+# than AUTO_REENABLE_MAX_MOVE_DEG since the drop (on 2026-12-01 the arm fell
+# several inches at a drop-out and the 1 s re-enable found it still moving).
+DROP_FOLLOWUP_SEC = 2.0              # log the pose again this long after a drop-out
+AUTO_REENABLE_STILL_SEC = 1.0
+AUTO_REENABLE_STILL_DEG_S = 0.5
+AUTO_REENABLE_SETTLE_TIMEOUT_SEC = 5.0
+AUTO_REENABLE_MAX_MOVE_DEG = 3.0
+ZERO_TEMP_MAX_AGE_SEC = 5.0          # diagnostics older than this don't count at zeroing
+ZERO_TEMP_WARN_INTERVAL_SEC = 60.0
+
+
+def zero_temp_drift_message(joint: int, t0: float, t: float, d: float) -> str:
+    return (f"Joint {joint} is {d:+.0f} C from its temperature when the torque sensors were "
+            f"zeroed ({t0:.0f} -> {t:.0f} C); its sensor reads off under load as it heats, "
+            "so the arm may drift in torque mode. Re-zero at candle when convenient.")
+
+
+def enable_mismatch_message(mismatch_nm: Sequence[float], limit_nm: float) -> str:
+    """Why enable was refused: joints whose sensor reads more than limit_nm
+    away from the firmware's gravity estimate."""
+    bad = [(j + 1, m) for j, m in enumerate(mismatch_nm) if abs(m) > limit_nm]
+    listed = ", ".join(f"joint {j} {m:+.2f} N*m" for j, m in bad)
+    hint = ""
+    if any(j == 4 for j, _ in bad):
+        hint = (" Joint 4's sensor ripple is worst near "
+                f"{'/'.join(str(a) for a in J4_RIPPLE_TROUGHS_DEG)} deg.")
+    return (f"Not enabling: torque sensor vs the firmware's gravity estimate is off by "
+            f"more than {limit_nm:.1f} N*m ({listed}). The firmware rejects torque mode "
+            "at about 2 N*m and drops straight back out. Move that joint 10-20 deg (or "
+            "check the arm isn't touching anything, and re-zero at candle if it's off "
+            f"everywhere), then enable again.{hint}")
 
 
 class Mode(enum.Enum):
@@ -192,10 +244,43 @@ class ControllerConfig:
     # Every Nth control tick (100 = 1 s), in any mode: log new entries in
     # the arm's own error log and changes in its QuickStatus flags. 0: off.
     firmware_check_every: int = 100
+    # Every Nth tick (100: 1 Hz), read actuator temperatures, motor currents
+    # and base voltage/current for the diagnostics topic and drop-out
+    # messages. 0: off.
+    diagnostics_every: int = 100
     # See kinova_velocity_to_deg_s. 1.0: on arm -0 the SDK's velocity already
     # matches d(position)/dt (kinova-ros's x2 made it read double, which
     # doubled springcontroller's velocity damping).
     velocity_scale: float = 1.0
+    # Angle-indexed per-joint torque offsets added to the command in torque
+    # mode (torque_correction.py). "": none.
+    torque_correction_file: str = ""
+    # Multiplies every offset. 0 turns the correction off without removing the
+    # file; 0.5 is a cautious first test.
+    torque_correction_scale: float = 1.0
+    # Pinocchio-model correction to the firmware's gravity model, added to the
+    # command in torque mode (gravity_correction.py). "": none.
+    gravity_correction_file: str = ""
+    gravity_correction_scale: float = 1.0
+    # Refuse to enable when any joint's torque sensor differs from the
+    # firmware's gravity estimate by more than this (N*m), averaged over a few
+    # reads just before switching. The firmware itself rejects torque mode at
+    # about 2 N*m (it switches back within ~0.1 s); on arm -0 that's mostly
+    # joint 4 near its sensor-ripple troughs (~60/150/240/330 deg). 0: no check.
+    enable_mismatch_limit_nm: float = 2.0
+    # Warn when a joint's actuator temperature has moved more than this (C)
+    # since zero_torque_sensors ran. Arm -0's joint 2 sensor drifts with heat
+    # (2026-11-24: ~0.011 N*m/C at no load, ~0.022 at 24 N*m), and an error
+    # over ~0.3 N*m lets the arm drift in torque mode. 0: no warning.
+    zero_temp_warn_c: float = 10.0
+    # After the firmware drops torque mode on its own (not a watchdog, SDK or
+    # user disable), re-enable after auto_reenable_delay_sec -- at most this
+    # many times in any 60 s; a further drop within the minute stays disabled.
+    # Arm -0 drops ~0.3-0.5/min at random with the arm still (README, "Open
+    # issue"). Drops within AUTO_REENABLE_MIN_HELD_SEC of enabling are the
+    # firmware rejecting the pose and are never retried. 0: off.
+    auto_reenable_per_min: int = 2
+    auto_reenable_delay_sec: float = 1.0
 
     def validate(self) -> None:
         if len(self.torque_limit_nm) != self.n_joints:
@@ -219,6 +304,22 @@ class ControllerConfig:
             raise ValueError("gravity_payload must be [mass_kg, com_x, com_y, com_z].")
         if not 0.0 <= self.torque_safety_factor <= 1.0:
             raise ValueError("torque_safety_factor must be in [0, 1].")
+        if not 0.0 <= self.torque_correction_scale <= MAX_CORRECTION_SCALE:
+            raise ValueError(
+                f"torque_correction_scale must be in [0, {MAX_CORRECTION_SCALE}].")
+        if not 0.0 <= self.gravity_correction_scale <= MAX_CORRECTION_SCALE:
+            raise ValueError(
+                f"gravity_correction_scale must be in [0, {MAX_CORRECTION_SCALE}].")
+        if not (math.isfinite(self.enable_mismatch_limit_nm)
+                and self.enable_mismatch_limit_nm >= 0.0):
+            raise ValueError("enable_mismatch_limit_nm must be >= 0 (0 = no check).")
+        if not (math.isfinite(self.zero_temp_warn_c) and self.zero_temp_warn_c >= 0.0):
+            raise ValueError("zero_temp_warn_c must be >= 0 (0 = no warning).")
+        if self.auto_reenable_per_min < 0:
+            raise ValueError("auto_reenable_per_min must be >= 0 (0 = off).")
+        if not (math.isfinite(self.auto_reenable_delay_sec)
+                and 0.0 <= self.auto_reenable_delay_sec <= 10.0):
+            raise ValueError("auto_reenable_delay_sec must be in [0, 10].")
 
 
 @dataclass
@@ -229,6 +330,13 @@ class Feedback:
     effort_nm: list[float]
     gravity_estimate_nm: Optional[list[float]]
     enabled: bool
+    # The torque correction for this pose (added to the command only while
+    # enabled); all zeros without a correction file.
+    correction_nm: list[float] = field(default_factory=list)
+    # The gravity correction for this pose, likewise.
+    gravity_correction_nm: list[float] = field(default_factory=list)
+    # The latest diagnostics reading (a new dict object when fresh), or None.
+    diagnostics: Optional[dict] = None
 
 
 def wrap_deg(angle: float) -> float:
@@ -270,6 +378,30 @@ class Gen2Controller:
     ) -> None:
         config.validate()
         self._cfg = config
+        self._correction: Optional[TorqueCorrection] = None
+        if config.torque_correction_file:
+            self._correction = TorqueCorrection(
+                load_table_file(config.torque_correction_file, config.n_joints),
+                config.torque_correction_scale, config.continuous_joints)
+            log.info(f"Torque correction from {config.torque_correction_file}: "
+                     f"{self._correction.describe()}")
+        self._gravity_correction: Optional[GravityCorrection] = None
+        if config.gravity_correction_file:
+            gcorr = load_gravity_correction(config.gravity_correction_file, config.n_joints,
+                                            config.gravity_correction_scale)
+            if not gcorr.payload_matches(config.gravity_payload):
+                raise ValueError(
+                    f"{config.gravity_correction_file} was fitted for gravity payload "
+                    f"{gcorr.payload}, but gravity_payload is {config.gravity_payload}. "
+                    "The correction is only right with the payload it was fitted for: "
+                    "set gravity_payload to match, or refit "
+                    "(tools/fit_gravity_correction.py --payload).")
+            self._gravity_correction = gcorr
+            log.info(f"Gravity correction from {config.gravity_correction_file}: "
+                     f"{gcorr.describe()}")
+            if not gcorr.meta.get("recorded_payload_checked", False):
+                log.warn("The gravity correction's recorded payload wasn't checked on the "
+                         "arm (see its note); treat it as provisional.")
         self._sdk_factory = sdk_factory
         self._log = log
         self._on_status = on_status
@@ -301,6 +433,17 @@ class Gen2Controller:
         # The firmware's error log and status flags (see firmware_diag.py).
         self._fw = FirmwareMonitor()
         self._last_position_deg: Optional[list[float]] = None
+        self._last_diagnostics: Optional[dict] = None
+        # Actuator temperatures when the torque sensors were last zeroed by this
+        # bridge (None: not zeroed this session, or temperatures unknown then).
+        self._zero_temps: Optional[list[float]] = None
+        # Automatic re-enables after firmware drop-outs (perf_counter times) and a
+        # generation counter: disable()/shutdown bump it to cancel a pending one.
+        self._auto_reenables: collections.deque = collections.deque()
+        self._auto_reenable_gen = 0
+        # (perf_counter, pose) at the last GetTrajectoryTorqueMode read that said 1.
+        self._last_torque_ok: Optional[tuple[float, list]] = None
+        self._diagnostics_ok = True
         # (t, pos_deg, vel_deg_s, effort_nm) for the settle check; a little
         # more than SETTLE_SEC at the control rate.
         self._recent = collections.deque(
@@ -346,6 +489,7 @@ class Gen2Controller:
         on_shutdown callback; shutdown() then finishes the job."""
         self._abort_move.set()
         self._stop_event.set()
+        self._auto_reenable_gen += 1
 
     def shutdown(self) -> None:
         """Stop the loop, restore position mode, close the SDK. Never blocks
@@ -412,11 +556,16 @@ class Gen2Controller:
             self._restore_position_mode()
         self._cmd_stale_warned = False
         self._on_status(ok)
-        (self._log.info if ok else self._log.error)(msg)
+        # Separate calls: rclpy fixes a call site's severity at its first use.
+        if ok:
+            self._log.info(msg)
+        else:
+            self._log.error(msg)
         return ok, msg
 
     def disable(self) -> tuple[bool, str]:
         with self._state_lock:
+            self._auto_reenable_gen += 1          # a deliberate disable wins
             was = self._mode
             if was is Mode.MOVING:
                 return False, "A joint move is in progress -- use abort_move."
@@ -498,7 +647,28 @@ class Gen2Controller:
             for addr in ACTUATOR_ADDRESSES[:self._cfg.n_joints]:
                 sdk.set_torque_zero(addr)
         ok = self._sdk_call_bounded("SetTorqueZero", zero)
-        return ok, "Torque sensors zeroed." if ok else "SetTorqueZero failed."
+        if not ok:
+            return False, "SetTorqueZero failed."
+        diag = self._last_diagnostics
+        if diag is not None and time.time() - diag["time"] <= ZERO_TEMP_MAX_AGE_SEC:
+            self._zero_temps = [float(t) for t in diag["actuator_temp_c"]]
+            return True, ("Torque sensors zeroed at actuator temps (C) "
+                          f"{[round(t, 1) for t in self._zero_temps]}.")
+        self._zero_temps = None
+        return True, "Torque sensors zeroed (actuator temperatures unknown -- no drift warning)."
+
+    def zero_temp_drift(self) -> Optional[tuple[int, float, float, float]]:
+        """(1-based joint, temp at zero, temp now, change) for the joint whose
+        temperature has moved most since zeroing, if that's more than
+        zero_temp_warn_c; else None."""
+        limit = self._cfg.zero_temp_warn_c
+        zero, diag = self._zero_temps, self._last_diagnostics
+        if limit <= 0.0 or zero is None or diag is None:
+            return None
+        now = diag["actuator_temp_c"]
+        j = max(range(min(len(zero), len(now))), key=lambda i: abs(now[i] - zero[i]))
+        d = now[j] - zero[j]
+        return (j + 1, zero[j], now[j], d) if abs(d) > limit else None
 
     # ── Connection ────────────────────────────────────────────────────────────
 
@@ -654,6 +824,10 @@ class Gen2Controller:
                 gravity_type=cfg.gravity_type,
                 gravity_params=cfg.gravity_params,
             ))
+            mismatch = self._enable_mismatch(sdk)
+            worst = max(range(cfg.n_joints), key=lambda j: abs(mismatch[j]))
+            if 0.0 < cfg.enable_mismatch_limit_nm < abs(mismatch[worst]):
+                return False, enable_mismatch_message(mismatch, cfg.enable_mismatch_limit_nm)
             result = switch_and_confirm(sdk, cfg.n_joints, cfg.torque_mode_confirm_sec)
             if not result.ok:
                 sdk.switch_trajectory_torque(False)
@@ -661,9 +835,19 @@ class Gen2Controller:
                                f"reported torque mode ({result.describe()}) -- staying in "
                                "position mode. tools/torque_switch_probe.py tests which "
                                "setup step is responsible.")
+            prot = ("firmware default" if cfg.torque_robot_protection < 0
+                    else cfg.torque_robot_protection)
+            drift = self.zero_temp_drift()
+            drift_note = f" {zero_temp_drift_message(*drift)}" if drift else ""
             return True, (f"Torque control ENABLED ({cfg.torque_control_type}, "
-                          f"payload {cfg.gravity_payload[0]:.2f} kg, "
-                          f"confirmed after {result.waited_sec:.2f}s).")
+                          f"payload {cfg.gravity_payload[0]:.2f} kg, robot protection {prot}, "
+                          f"ripple x{cfg.torque_correction_scale:g}"
+                          f"{'' if self._correction else ' (none)'}, gravity correction "
+                          f"x{cfg.gravity_correction_scale:g}"
+                          f"{'' if self._gravity_correction else ' (none)'}, "
+                          f"sensor vs gravity estimate at enable: largest "
+                          f"{abs(mismatch[worst]):.2f} N*m on joint {worst + 1}; "
+                          f"confirmed after {result.waited_sec:.2f}s).{drift_note}")
         except Exception as exc:
             try:
                 self._sdk.switch_trajectory_torque(False)
@@ -672,6 +856,19 @@ class Gen2Controller:
             return False, f"Enable failed: {type(exc).__name__}: {exc}"
         finally:
             self._sdk_lock.release()
+
+    def _enable_mismatch(self, sdk) -> list[float]:
+        """Mean (sensor torque - firmware gravity estimate) per joint over a few
+        reads, taken after the payload is set. Joints in ignore_silent_joints
+        read 0."""
+        n = self._cfg.n_joints
+        acc = [0.0] * n
+        for _ in range(ENABLE_MISMATCH_SAMPLES):
+            eff = sdk.get_angular_force()[:n]
+            est = sdk.get_angular_torque_gravity_estimation()[:n]
+            acc = [a + e - g for a, e, g in zip(acc, eff, est)]
+        return [0.0 if j in self._cfg.ignore_silent_joints else a / ENABLE_MISMATCH_SAMPLES
+                for j, a in enumerate(acc)]
 
     def _restore_position_mode(self) -> None:
         """Best-effort, bounded: the disable/shutdown/fault path must never hang."""
@@ -696,6 +893,109 @@ class Gen2Controller:
         self._log.error(f"{reason} -- torque control DISABLED.")
         self._restore_position_mode()
         self._on_status(False)
+
+    def _schedule_auto_reenable(self, held_sec: float, drop_pose: Sequence[float]) -> None:
+        """After a firmware drop-out: re-enable in auto_reenable_delay_sec on a
+        timer thread (enable() takes up to torque_mode_confirm_sec, too long to
+        block the control loop), unless that would exceed
+        auto_reenable_per_min in the last minute."""
+        n = self._cfg.auto_reenable_per_min
+        if n <= 0:
+            return
+        if not held_sec >= AUTO_REENABLE_MIN_HELD_SEC:
+            self._log.error(
+                f"Not re-enabling automatically: torque dropped {held_sec:.2f}s after "
+                "enable, so the firmware is rejecting this pose (see "
+                "enable_mismatch_limit_nm). Move the arm and enable manually.")
+            return
+        now = time.perf_counter()
+        with self._state_lock:
+            while self._auto_reenables and now - self._auto_reenables[0] > AUTO_REENABLE_WINDOW_SEC:
+                self._auto_reenables.popleft()
+            if len(self._auto_reenables) >= n:
+                limited = True
+            else:
+                limited = False
+                self._auto_reenables.append(now)
+                count = len(self._auto_reenables)
+            gen = self._auto_reenable_gen
+        if limited:
+            self._log.error(
+                f"Not re-enabling automatically: already re-enabled {n} time(s) in the last "
+                f"{AUTO_REENABLE_WINDOW_SEC:.0f} s (auto_reenable_per_min). Enable manually "
+                "once the arm is ready.")
+            return
+        self._log.warn(
+            f"Will re-enable torque automatically once the arm is at rest, after at least "
+            f"{self._cfg.auto_reenable_delay_sec:.1f} s ({count} of {n} allowed per minute).")
+        threading.Thread(target=self._auto_reenable, args=(gen, list(drop_pose)),
+                         daemon=True, name="gen2_auto_reenable").start()
+
+    def _log_after_drop(self, drop_pose: list) -> None:
+        """DROP_FOLLOWUP_SEC after a drop-out, log where the arm ended up --
+        the drop-out message is written within 0.1 s, before any sag is over."""
+        if self._stop_event.wait(DROP_FOLLOWUP_SEC):
+            return
+        with self._state_lock:
+            pos = self._last_position_deg
+        if pos is None:
+            return
+        joint, moved = self._moved_since(drop_pose, pos)
+        self._log.warn(
+            f"{DROP_FOLLOWUP_SEC:.0f} s after the drop-out: joint angles (deg) "
+            f"{[round(p, 1) for p in pos]}; largest change since the last torque-mode "
+            f"check: joint {joint} {moved:.1f} deg.")
+
+    def _moved_since(self, drop_pose: Sequence[float],
+                     pos: Sequence[float]) -> tuple[int, float]:
+        """(1-based joint, deg) of the largest move from drop_pose to pos."""
+        cont = set(self._cfg.continuous_joints)
+        d = [abs(wrap_deg(p - q)) if i in cont else abs(p - q)
+             for i, (p, q) in enumerate(zip(pos, drop_pose))]
+        j = max(range(len(d)), key=d.__getitem__)
+        return j + 1, d[j]
+
+    def _auto_reenable(self, gen: int, drop_pose: list) -> None:
+        """Wait auto_reenable_delay_sec, then for the arm to be still; re-enable
+        only if it hasn't moved more than AUTO_REENABLE_MAX_MOVE_DEG since the
+        drop. Gives up (and says why) otherwise."""
+        def cancelled() -> bool:
+            with self._state_lock:
+                return (gen != self._auto_reenable_gen or self._stop_event.is_set()
+                        or self._mode is not Mode.IDLE)
+        start = time.perf_counter()
+        if self._stop_event.wait(self._cfg.auto_reenable_delay_sec) or cancelled():
+            return
+        while True:
+            if cancelled():
+                return
+            with self._state_lock:
+                recent = list(self._recent)
+            now = time.perf_counter()
+            if recent:
+                joint, moved = self._moved_since(drop_pose, recent[-1][1])
+                if moved > AUTO_REENABLE_MAX_MOVE_DEG:
+                    self._log.error(
+                        f"Not re-enabling automatically: joint {joint} moved {moved:.1f} deg "
+                        f"after the drop-out (limit {AUTO_REENABLE_MAX_MOVE_DEG:.0f}). Check the "
+                        "arm and enable manually.")
+                    return
+                window = [r for r in recent if now - r[0] <= AUTO_REENABLE_STILL_SEC]
+                long_enough = recent[0][0] <= now - AUTO_REENABLE_STILL_SEC
+                if long_enough and window and all(
+                        abs(v) < AUTO_REENABLE_STILL_DEG_S for r in window for v in r[2]):
+                    break
+            if now - start > AUTO_REENABLE_SETTLE_TIMEOUT_SEC:
+                self._log.error(
+                    "Not re-enabling automatically: the arm didn't come to rest within "
+                    f"{AUTO_REENABLE_SETTLE_TIMEOUT_SEC:.0f} s of the drop-out. Enable manually.")
+                return
+            if self._stop_event.wait(0.05):
+                return
+        self._log.info(
+            f"Arm at rest {now - start:.1f} s after the drop-out; largest move since: "
+            f"joint {joint} {moved:.1f} deg. Re-enabling.")
+        self.enable()                             # logs its own outcome
 
     # ── Control loop ──────────────────────────────────────────────────────────
 
@@ -730,6 +1030,7 @@ class Gen2Controller:
             mode = self._mode
             torques = list(self._desired_torques)
             last_cmd = self._last_cmd_time
+            prev_pos = self._last_position_deg
 
         if mode is Mode.TORQUE and self._watchdog_tripped(last_cmd):
             self._force_disable(
@@ -740,6 +1041,11 @@ class Gen2Controller:
             with self._sdk_lock:
                 sdk = self._sdk
                 if mode is Mode.TORQUE:
+                    # Correction from the previous tick's pose (10 ms old), before
+                    # clamping so the limits still bound what's sent.
+                    torques = [t + c + g for t, c, g in zip(
+                        torques, self._correction_for(prev_pos),
+                        self._gravity_correction_for(prev_pos))]
                     clamped = [max(-lim, min(lim, t))
                                for t, lim in zip(torques, self._cfg.torque_limit_nm)]
                     sdk.send_angular_torque_command(clamped)
@@ -760,6 +1066,9 @@ class Gen2Controller:
                 elif (self._cfg.firmware_check_every > 0
                       and self._tick % self._cfg.firmware_check_every == 0):
                     fw_errors, fw_changes = self._fw.poll(sdk)
+                if (self._diagnostics_ok and self._cfg.diagnostics_every > 0
+                        and self._tick % self._cfg.diagnostics_every == 0):
+                    self._read_diagnostics(sdk)
         except (KinovaSdkError, OSError) as exc:
             self._consecutive_sdk_errors += 1
             if self._consecutive_sdk_errors >= self._cfg.sdk_error_disconnect_count:
@@ -779,19 +1088,33 @@ class Gen2Controller:
         if fw_changes:
             self._log.info("Firmware status changed: " + ", ".join(fw_changes))
 
+        if firmware_mode == 1:
+            self._last_torque_ok = (time.perf_counter(), list(pos))
         if firmware_mode is not None and firmware_mode != 1:
             self._log.error("Firmware state when it left torque mode:\n  "
                             + "\n  ".join(fw_snapshot))
             since = (time.perf_counter() - self._enabled_at
                      if self._enabled_at is not None else float("nan"))
+            diag = self._last_diagnostics
+            temps = (f" Last actuator temps (C): "
+                     f"{[round(t, 1) for t in diag['actuator_temp_c']]}, read "
+                     f"{time.time() - diag['time']:.1f}s before." if diag else "")
+            angles = f" Joint angles (deg): {[round(p, 1) for p in pos]}"
+            if self._last_torque_ok is not None:
+                t_ok, pose_ok = self._last_torque_ok
+                angles += (f"; at the last check still in torque mode, "
+                           f"{time.perf_counter() - t_ok:.2f}s before: "
+                           f"{[round(p, 1) for p in pose_ok]}")
             self._force_disable(
                 f"The arm left torque mode on its own {since:.2f}s after enable "
-                f"(GetTrajectoryTorqueMode = {firmware_mode}). Kinova's documented "
-                "causes: measured vs computed gravity torques too different (zero the "
-                "torque sensors at candle; check gravity_payload), the torque "
-                "safety-factor velocity threshold, or the firmware's command-"
-                "inactivity timeout")
+                f"(GetTrajectoryTorqueMode = {firmware_mode}).{temps}{angles}.")
             mode = Mode.IDLE
+            drop_pose = (self._last_torque_ok[1] if self._last_torque_ok is not None
+                         else list(pos))
+            self._last_torque_ok = None
+            threading.Thread(target=self._log_after_drop, args=(drop_pose,),
+                             daemon=True, name="gen2_drop_followup").start()
+            self._schedule_auto_reenable(since, pos)
 
         self._update_silent_joints(pos, vel, eff)
         with self._state_lock:
@@ -808,6 +1131,9 @@ class Gen2Controller:
             effort_nm=list(eff),
             gravity_estimate_nm=self._last_gravity_estimate,
             enabled=enabled,
+            correction_nm=self._correction_for(pos),
+            gravity_correction_nm=self._gravity_correction_for(pos),
+            diagnostics=self._last_diagnostics,
         ))
 
     def _update_silent_joints(self, pos, vel, eff) -> None:
@@ -902,11 +1228,43 @@ class Gen2Controller:
             with self._state_lock:
                 if self._mode is Mode.MOVING:
                     self._mode = Mode.IDLE
-            (self._log.info if status == "SUCCEEDED" else self._log.warn)(
-                f"Joint move finished: {status}")
+            if status == "SUCCEEDED":
+                self._log.info(f"Joint move finished: {status}")
+            else:
+                self._log.warn(f"Joint move finished: {status}")
             self._on_move_status(status)
 
     # ── Helpers ───────────────────────────────────────────────────────────────
+
+    def _correction_for(self, pos_deg) -> list[float]:
+        if self._correction is None:
+            return [0.0] * self._cfg.n_joints
+        return self._correction.offsets(pos_deg, self._cfg.n_joints)
+
+    def _read_diagnostics(self, sdk) -> None:
+        """Caller holds the SDK lock. A failure turns diagnostics off for the
+        session rather than counting as a control-tick SDK error."""
+        try:
+            info = sdk.get_sensors_info()
+            info["motor_current_a"] = sdk.get_angular_current()[:self._cfg.n_joints]
+        except (KinovaSdkError, OSError, AttributeError) as exc:
+            self._diagnostics_ok = False
+            self._log.warn(f"Diagnostics unavailable ({exc}); not reading them again.")
+            return
+        info["actuator_temp_c"] = info["actuator_temp_c"][:self._cfg.n_joints]
+        info["time"] = time.time()
+        if self._zero_temps is not None:
+            info["zero_temp_c"] = list(self._zero_temps)
+        self._last_diagnostics = info
+        drift = self.zero_temp_drift()
+        if drift is not None:
+            self._log_throttled("warn", "zero_temp_drift", zero_temp_drift_message(*drift),
+                                ZERO_TEMP_WARN_INTERVAL_SEC)
+
+    def _gravity_correction_for(self, pos_deg) -> list[float]:
+        if self._gravity_correction is None:
+            return [0.0] * self._cfg.n_joints
+        return self._gravity_correction.offsets_for(pos_deg)
 
     def _sdk_call_bounded(self, name: str, fn: Callable[[object], None]) -> bool:
         if self._sdk is None or not self._connected:
@@ -928,5 +1286,12 @@ class Gen2Controller:
         crashed gen3_torque_control when used from two threads)."""
         now = time.perf_counter()
         if now - self._log_gate_times.get(key, -1.0) >= interval_sec:
-            getattr(self._log, level)(message)
+            # One call per severity: rclpy fixes a call site's severity at its
+            # first use, and this helper is shared by warn and error callers.
+            if level == "error":
+                self._log.error(message)
+            elif level == "warn":
+                self._log.warn(message)
+            else:
+                self._log.info(message)
             self._log_gate_times[key] = now

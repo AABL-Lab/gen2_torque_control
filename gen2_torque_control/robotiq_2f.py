@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from typing import Callable, Optional
 
 DEFAULT_SLAVE_ID = 9
 _REQUEST_REGISTER = 1000
@@ -42,6 +43,14 @@ OBJ_MOVING = 0
 OBJ_STOPPED_OPENING = 1   # contact while opening
 OBJ_STOPPED_CLOSING = 2   # contact while closing
 OBJ_AT_TARGET = 3         # reached the requested position, no object
+
+# Sentences for the node's "object state" log line.
+OBJ_DESCRIPTIONS = {
+    OBJ_MOVING: "moving",
+    OBJ_STOPPED_OPENING: "detected while opening",
+    OBJ_STOPPED_CLOSING: "detected while closing",
+    OBJ_AT_TARGET: "at requested position, no object",
+}
 
 _OBJ_NAMES = {
     OBJ_MOVING: "moving",
@@ -102,6 +111,7 @@ class GripperStatus:
             "activated": self.ready,
             "state": self.state,
             "object": _OBJ_NAMES[self.object_status],
+            "object_code": self.object_status,  # raw gOBJ
             "position": self.position,
             "requested_position": self.requested_position,
             "current": self.current,
@@ -121,6 +131,10 @@ class Robotiq2F:
         self._timeout_sec = timeout_sec
         self._serial_factory = serial_factory
         self._ser = None
+        # Called after every write the gripper acknowledged, with
+        # (act, go_to, position, speed, force) -- one hook for every write
+        # path, so a log of it shows everything actually sent.
+        self.on_write: Optional[Callable[[bool, bool, int, int, int], None]] = None
 
     @property
     def is_open(self) -> bool:
@@ -184,6 +198,8 @@ class Robotiq2F:
             action, 0x00, 0x00, position, speed, force,
         ))
         self._transact(_frame(body), 8)
+        if self.on_write is not None:
+            self.on_write(act, go_to, position, speed, force)
 
     def read_status(self) -> GripperStatus:
         body = bytes((

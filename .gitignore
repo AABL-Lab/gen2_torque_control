@@ -2,3 +2,12 @@ __pycache__/
 *.pyc
 *~
 .pytest_cache/
+# Recorded probe/sweep data (payload_frame_probe.py logs, joint_sweep.py CSVs)
+*.jsonl
+*.csv
+# ...except committed per-arm correction tables
+!config/*.csv
+# rosbag2 recordings (a bag directory holds metadata.yaml plus .db3/.mcap files)
+*.db3
+*.mcap
+metadata.yaml

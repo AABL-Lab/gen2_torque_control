@@ -18,6 +18,7 @@ interface shape as gen3_torque_control, under a gen2_torque_control/ prefix:
   gen2_torque_control/gripper_activate    ← std_srvs/Trigger (jaws sweep open/closed)
   gen2_torque_control/gripper_status      → String JSON, gripper_poll_sec
   gen2_torque_control/zero_torque_sensors ← std_srvs/Trigger (candle pose only)
+  gen2_torque_control/diagnostics         → String JSON, 1 Hz: actuator temps, motor currents
   gen2_torque_control/firmware_gravity_torque → JointState (effort = firmware gravity estimate)
 
 Gravity compensation is done by the arm's firmware in torque mode, not by
@@ -58,6 +59,7 @@ from gen2_torque_control.gripper import GripperManager
 from gen2_torque_control.robotiq_2f import DEFAULT_SLAVE_ID, Robotiq2F
 from gen2_torque_control.kinova_sdk import KinovaSdk, KinovaSdkLoadError, resolve_lib_dir
 from gen2_torque_control.ros_util import safe_publish
+from gen2_torque_control.torque_correction import resolve_table_path
 
 _DEFAULTS = ControllerConfig()
 
@@ -86,6 +88,10 @@ class Gen2TorqueControlNode(Node):
         self.declare_parameter("torque_inactivity_type", _DEFAULTS.torque_inactivity_type)
         self.declare_parameter("torque_robot_protection", _DEFAULTS.torque_robot_protection)
         self.declare_parameter("torque_mode_confirm_sec", _DEFAULTS.torque_mode_confirm_sec)
+        self.declare_parameter("enable_mismatch_limit_nm", _DEFAULTS.enable_mismatch_limit_nm)
+        self.declare_parameter("zero_temp_warn_c", _DEFAULTS.zero_temp_warn_c)
+        self.declare_parameter("auto_reenable_per_min", _DEFAULTS.auto_reenable_per_min)
+        self.declare_parameter("auto_reenable_delay_sec", _DEFAULTS.auto_reenable_delay_sec)
         self.declare_parameter("gravity_type", _DEFAULTS.gravity_type)
         # Empty double arrays can't be declared from a default; use a
         # one-element placeholder and treat [0.0] as "none".
@@ -97,6 +103,14 @@ class Gen2TorqueControlNode(Node):
         self.declare_parameter("ignore_silent_joints", [-1])
         self.declare_parameter("velocity_scale", _DEFAULTS.velocity_scale)
         self.declare_parameter("firmware_check_every", _DEFAULTS.firmware_check_every)
+        # Angle-indexed torque offsets (torque_correction.py): a path, or a
+        # file name in this package's config/. "": none.
+        self.declare_parameter("torque_correction_file", _DEFAULTS.torque_correction_file)
+        self.declare_parameter("torque_correction_scale", _DEFAULTS.torque_correction_scale)
+        # Pinocchio correction to the firmware's gravity model
+        # (gravity_correction.py): a path, or a file name in config/. "": none.
+        self.declare_parameter("gravity_correction_file", _DEFAULTS.gravity_correction_file)
+        self.declare_parameter("gravity_correction_scale", _DEFAULTS.gravity_correction_scale)
         # Robotiq 2F-85 on its own RS-485 link (USB-RS485 adapter), not the
         # Kinova SDK. udev/11-robotiq-2f85.rules makes /dev/robotiq_2f85.
         # "" = no gripper.
@@ -104,7 +118,7 @@ class Gen2TorqueControlNode(Node):
         self.declare_parameter("gripper_baud", 115200)
         self.declare_parameter("gripper_slave_id", DEFAULT_SLAVE_ID)
         self.declare_parameter("gripper_speed", 128)  # 0..255
-        self.declare_parameter("gripper_force", 64)   # 0..255
+        self.declare_parameter("gripper_force", 0)    # 0..255; 0 = gentlest grip
         self.declare_parameter("gripper_poll_sec", 0.5)
 
         p = lambda name: self.get_parameter(name).value  # noqa: E731
@@ -125,6 +139,10 @@ class Gen2TorqueControlNode(Node):
             torque_inactivity_type=p("torque_inactivity_type"),
             torque_robot_protection=p("torque_robot_protection"),
             torque_mode_confirm_sec=p("torque_mode_confirm_sec"),
+            enable_mismatch_limit_nm=float(p("enable_mismatch_limit_nm")),
+            zero_temp_warn_c=float(p("zero_temp_warn_c")),
+            auto_reenable_per_min=int(p("auto_reenable_per_min")),
+            auto_reenable_delay_sec=float(p("auto_reenable_delay_sec")),
             gravity_type=p("gravity_type"),
             gravity_params=gravity_params,
             gravity_payload=list(p("gravity_payload")),
@@ -134,6 +152,12 @@ class Gen2TorqueControlNode(Node):
             ignore_silent_joints=[j for j in p("ignore_silent_joints") if j >= 0],
             velocity_scale=p("velocity_scale"),
             firmware_check_every=p("firmware_check_every"),
+            torque_correction_file=(resolve_table_path(p("torque_correction_file"))
+                                    if p("torque_correction_file") else ""),
+            torque_correction_scale=float(p("torque_correction_scale")),
+            gravity_correction_file=(resolve_table_path(p("gravity_correction_file"))
+                                     if p("gravity_correction_file") else ""),
+            gravity_correction_scale=float(p("gravity_correction_scale")),
         )
         if config.ignore_silent_joints:
             self.get_logger().warn(
@@ -152,6 +176,16 @@ class Gen2TorqueControlNode(Node):
         self._gravity_pub = self.create_publisher(
             JointState, "gen2_torque_control/firmware_gravity_torque", 10)
         self._last_gravity_estimate = None
+        # The correction for the current pose -- what the bridge adds to the
+        # command while enabled (zeros without a correction file).
+        self._correction_pub = self.create_publisher(
+            JointState, "gen2_torque_control/torque_correction", 10)
+        self._gravity_correction_pub = self.create_publisher(
+            JointState, "gen2_torque_control/gravity_correction", 10)
+        # Actuator temperatures, motor currents, base voltage/current: JSON, 1 Hz.
+        self._diagnostics_pub = self.create_publisher(
+            String, "gen2_torque_control/diagnostics", 10)
+        self._last_diagnostics = None
 
         self._controller = Gen2Controller(
             sdk_factory=lambda: KinovaSdk(lib_dir or None),
@@ -265,6 +299,22 @@ class Gen2TorqueControlNode(Node):
         # checked on hardware (gen3 turned out to need a negation).
         msg.effort = list(fb.effort_nm)
         self._publish(self._js_pub, msg)
+
+        cmsg = JointState()
+        cmsg.header.stamp = msg.header.stamp
+        cmsg.name = list(self._joint_names)
+        cmsg.effort = list(fb.correction_nm)
+        self._publish(self._correction_pub, cmsg)
+        gcmsg = JointState()
+        gcmsg.header.stamp = msg.header.stamp
+        gcmsg.name = list(self._joint_names)
+        gcmsg.effort = list(fb.gravity_correction_nm)
+        self._publish(self._gravity_correction_pub, gcmsg)
+
+        if fb.diagnostics is not None and fb.diagnostics is not self._last_diagnostics:
+            self._last_diagnostics = fb.diagnostics
+            self._publish(self._diagnostics_pub,
+                          String(data=json.dumps(dict(fb.diagnostics, enabled=fb.enabled))))
 
         estimate = fb.gravity_estimate_nm
         if estimate is not None and estimate is not self._last_gravity_estimate:

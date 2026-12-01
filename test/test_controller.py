@@ -1,5 +1,6 @@
 """Gen2Controller state machine / safety tests against a fake SDK (no ROS, no arm)."""
 
+import inspect
 import time
 
 import pytest
@@ -12,12 +13,24 @@ from gen2_torque_control.controller import (
 
 
 class ListLog:
+    """Records log lines. Like rclpy's logger, raises if one call site logs at
+    different severities (rclpy: 'Logger severity cannot be changed between
+    calls.' -- it crashed the node on 2026-11-24)."""
+
     def __init__(self):
         self.lines = []
+        self._site_level = {}
 
-    def info(self, m): self.lines.append(("info", m))
-    def warn(self, m): self.lines.append(("warn", m))
-    def error(self, m): self.lines.append(("error", m))
+    def _log(self, level, m):
+        caller = inspect.stack()[2]
+        site = (caller.filename, caller.lineno)
+        if self._site_level.setdefault(site, level) != level:
+            raise ValueError("Logger severity cannot be changed between calls.")
+        self.lines.append((level, m))
+
+    def info(self, m): self._log("info", m)
+    def warn(self, m): self._log("warn", m)
+    def error(self, m): self._log("error", m)
 
 
 def make(**cfg):
@@ -345,3 +358,127 @@ def test_joint_going_silent_while_enabled_disables():
         ctrl.set_torque_command([0.0] * 7)
         ctrl.step()
     assert not ctrl.enabled and status[-1] is False
+
+
+def test_enable_refused_on_sensor_vs_gravity_mismatch():
+    ctrl, sdk, status, _, _ = make()
+    sdk.gravity = [0.0, 5.0, 1.0, -3.0, 0.0, 0.0, 0.0]
+    sdk.force = [0.1, 5.3, 1.2, -0.8, 0.0, 0.0, 0.0]     # joint 4 off by +2.2 N*m
+    ok, msg = ctrl.enable()
+    assert not ok and not ctrl.enabled
+    assert "joint 4 +2.20 N*m" in msg and "joint 2" not in msg
+    assert "330 deg" in msg                                 # joint 4 ripple hint
+    assert "switch_trajectory_torque(True)" not in sdk.calls
+    assert "set_gravity_payload" in sdk.calls               # read after the payload is set
+    sdk.force[3] = -1.5                                     # 1.5 N*m: under the limit
+    ok, msg = ctrl.enable()
+    assert ok, msg
+    assert "largest 1.50 N*m on joint 4" in msg
+
+
+def test_enable_mismatch_check_off_and_ignored_joints():
+    ctrl, sdk, _, _, _ = make(enable_mismatch_limit_nm=0.0)
+    sdk.force = [0.0, 0.0, 0.0, 9.0, 0.0, 0.0, 0.0]
+    assert ctrl.enable()[0]
+    ctrl, sdk, _, _, _ = make(ignore_silent_joints=[6])
+    sdk.force = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 9.0]
+    assert ctrl.enable()[0]
+    sdk.force = [0.0, 0.0, -2.5, 0.0, 0.0, 0.0, 0.0]
+    ctrl.disable()
+    ok, msg = ctrl.enable()
+    assert not ok and "joint 3 -2.50" in msg and "330 deg" not in msg
+    with pytest.raises(ValueError):
+        ControllerConfig(enable_mismatch_limit_nm=-1.0).validate()
+
+
+def _firmware_drop(ctrl, sdk, held_sec=5.0):
+    """Torque on for held_sec, then the firmware leaves torque mode by itself."""
+    ctrl._enabled_at = time.perf_counter() - held_sec
+    sdk.torque_mode = 0
+    ctrl.set_torque_command([0.0] * 7)
+    ctrl.step()
+    settled_history(ctrl, sdk.position)          # the arm comes to rest where it dropped
+
+
+def _wait(pred, timeout=1.0):
+    end = time.time() + timeout
+    while time.time() < end and not pred():
+        time.sleep(0.01)
+    return pred()
+
+
+def test_auto_reenable_after_firmware_drop_rate_limited():
+    ctrl, sdk, status, _, _ = make(mode_check_every=1, auto_reenable_delay_sec=0.0)
+    assert ctrl.enable()[0]
+    for k in (1, 2):
+        _firmware_drop(ctrl, sdk)
+        assert _wait(lambda: ctrl.enabled), f"drop {k} not re-enabled"
+        assert any(f"({k} of 2 allowed per minute)" in m for _, m in ctrl._log.lines)
+    _firmware_drop(ctrl, sdk)                     # third within the minute
+    time.sleep(0.1)
+    assert not ctrl.enabled and status[-1] is False
+    assert any("already re-enabled 2 time(s)" in m for _, m in ctrl._log.lines)
+    ctrl._auto_reenables[0] -= 61.0               # oldest one ages out of the window
+    assert ctrl.enable()[0]
+    _firmware_drop(ctrl, sdk)
+    assert _wait(lambda: ctrl.enabled)
+
+
+def test_auto_reenable_skips_immediate_rejection_and_watchdog():
+    ctrl, sdk, _, _, _ = make(mode_check_every=1, auto_reenable_delay_sec=0.0)
+    assert ctrl.enable()[0]
+    _firmware_drop(ctrl, sdk, held_sec=0.1)       # firmware rejecting the pose
+    time.sleep(0.1)
+    assert not ctrl.enabled
+    assert any("rejecting this pose" in m for _, m in ctrl._log.lines)
+    ctrl2, sdk2, _, _, _ = make(cmd_timeout_sec=0.05, auto_reenable_delay_sec=0.0)
+    assert ctrl2.enable()[0]
+    ctrl2._last_cmd_time = time.perf_counter() - 1.0   # command stream died
+    ctrl2.step()
+    time.sleep(0.1)
+    assert not ctrl2.enabled
+    assert not any("automatically" in m for _, m in ctrl2._log.lines)
+
+
+def test_auto_reenable_cancelled_by_disable_or_off():
+    ctrl, sdk, _, _, _ = make(mode_check_every=1, auto_reenable_delay_sec=0.2)
+    assert ctrl.enable()[0]
+    _firmware_drop(ctrl, sdk)
+    ctrl.disable()                                # user disables during the delay
+    time.sleep(0.35)
+    assert not ctrl.enabled
+    ctrl, sdk, _, _, _ = make(mode_check_every=1, auto_reenable_per_min=0)
+    assert ctrl.enable()[0]
+    _firmware_drop(ctrl, sdk)
+    time.sleep(0.1)
+    assert not ctrl.enabled
+    with pytest.raises(ValueError):
+        ControllerConfig(auto_reenable_per_min=-1).validate()
+
+
+def test_auto_reenable_refused_after_large_move(monkeypatch):
+    ctrl, sdk, _, _, _ = make(mode_check_every=1, auto_reenable_delay_sec=0.0)
+    assert ctrl.enable()[0]
+    ctrl._enabled_at = time.perf_counter() - 5.0
+    sdk.torque_mode = 0
+    ctrl.step()                                   # drop at the current pose
+    sagged = list(sdk.position)
+    sagged[1] -= 6.0                              # joint 2 fell 6 deg
+    settled_history(ctrl, sagged)
+    time.sleep(0.2)
+    assert not ctrl.enabled
+    assert any("joint 2 moved 6.0 deg" in m for _, m in ctrl._log.lines)
+
+
+def test_auto_reenable_waits_for_rest_then_gives_up(monkeypatch):
+    import gen2_torque_control.controller as c
+    monkeypatch.setattr(c, "AUTO_REENABLE_SETTLE_TIMEOUT_SEC", 0.3)
+    ctrl, sdk, _, _, _ = make(mode_check_every=1, auto_reenable_delay_sec=0.0)
+    assert ctrl.enable()[0]
+    ctrl._enabled_at = time.perf_counter() - 5.0
+    sdk.torque_mode = 0
+    ctrl.step()
+    settled_history(ctrl, sdk.position, vel=[0, 2.0, 0, 0, 0, 0, 0])   # still swinging
+    time.sleep(0.5)
+    assert not ctrl.enabled
+    assert any("didn't come to rest" in m for _, m in ctrl._log.lines)

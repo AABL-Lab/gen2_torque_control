@@ -19,6 +19,9 @@ setup(
             glob.glob('lib/x86_64-linux-gnu/*.so')),
         ('share/' + package_name + '/lib', ['lib/LICENSE.kinova']),
         ('share/' + package_name + '/udev', glob.glob('udev/*.rules')),
+        # Torque correction tables (torque_correction.py), per arm.
+        ('share/' + package_name + '/config',
+            glob.glob('config/*.csv') + glob.glob('config/*.json') + glob.glob('config/*.urdf')),
     ],
     package_data={'': ['py.typed']},
     install_requires=['setuptools'],

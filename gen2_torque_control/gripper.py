@@ -11,7 +11,9 @@ from __future__ import annotations
 import threading
 from typing import Callable, Optional
 
-from gen2_torque_control.robotiq_2f import GripperError, GripperStatus, Robotiq2F
+from gen2_torque_control.robotiq_2f import (
+    OBJ_DESCRIPTIONS, GripperError, GripperStatus, Robotiq2F,
+)
 
 OPEN_POSITION = 0
 CLOSED_POSITION = 255
@@ -33,6 +35,10 @@ class GripperManager:
         self._activating = False
         self._last_error: Optional[str] = None
         self._status: Optional[GripperStatus] = None
+        # gOBJ last logged; None = log the next reading whatever it is.
+        self._last_object_status: Optional[int] = None
+        self._write_count = 0
+        gripper.on_write = self._log_write
         self._thread = threading.Thread(target=self._run, name="gripper", daemon=True)
 
     def start(self) -> None:
@@ -94,6 +100,7 @@ class GripperManager:
                 status = self._gripper.activate(timeout_sec=10.0)
             self._status = status
             self._log.info("Gripper activated.")
+            self._log_object_state(status)
         except GripperError as e:
             self._log.error(f"Gripper activation failed: {e}")
             self._last_error = str(e)
@@ -107,12 +114,35 @@ class GripperManager:
             if self._last_error is not None:
                 self._log.info("Gripper is responding again.")
             self._last_error = None
+            self._log_object_state(self._status)
         except GripperError as e:
             self._status = None
+            self._last_object_status = None
             if str(e) != self._last_error:  # log each new problem once
                 self._log.warn(f"Gripper unavailable: {e}")
             self._last_error = str(e)
         self._publish()
+
+    # ── Logging ────────────────────────────────────────────────────────────
+
+    def _log_write(self, act: bool, go_to: bool, position: int, speed: int, force: int) -> None:
+        """Every Modbus write the gripper acknowledged, numbered, so the log
+        shows whether anything is sent beyond the one per command."""
+        self._write_count += 1
+        self._log.info(
+            f"Gripper Modbus write #{self._write_count}: rACT={int(act)} rGTO={int(go_to)} "
+            f"position={position} speed={speed} force={force}")
+
+    def _log_object_state(self, status: GripperStatus) -> None:
+        """One INFO line per change of gOBJ, not per poll. At the 0.5 s poll
+        a quick move can finish between reads, so 'moving' may not appear."""
+        if status.object_status == self._last_object_status:
+            return
+        self._last_object_status = status.object_status
+        self._log.info(
+            f"Gripper object state: {OBJ_DESCRIPTIONS[status.object_status]} "
+            f"(gOBJ {status.object_status}) at position {status.position}/255, "
+            f"current {status.current}.")
 
     def _publish(self, extra: Optional[dict] = None) -> None:
         if self._status is not None:

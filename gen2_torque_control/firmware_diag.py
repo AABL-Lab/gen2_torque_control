@@ -46,11 +46,12 @@ def status_dict(status) -> dict:
     return {f: int(getattr(status, f)) for f in STATUS_FIELDS}
 
 
-def describe_sensors(info) -> str:
-    temps = [round(getattr(info, f"ActuatorTemp{i}"), 1) for i in range(1, 8)]
-    return (f"supply {info.Voltage:.1f} V {info.Current:.2f} A; actuator temps (C) {temps}; "
-            f"accel (g) [{info.AccelerationX:.2f}, {info.AccelerationY:.2f}, "
-            f"{info.AccelerationZ:.2f}]")
+def describe_sensors(info: dict) -> str:
+    """info: KinovaSdk.get_sensors_info()'s dict."""
+    temps = [round(t, 1) for t in info["actuator_temp_c"]]
+    ax, ay, az = info["accel"]
+    return (f"supply {info['voltage_v']:.1f} V {info['current_a']:.2f} A; actuator temps (C) "
+            f"{temps}; accel (g) [{ax:.2f}, {ay:.2f}, {az:.2f}]")
 
 
 class FirmwareMonitor:
