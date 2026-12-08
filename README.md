@@ -396,6 +396,28 @@ ros2 launch gen2_torque_control gen2_torque_control.launch.py auto_reenable_per_
 python3 tools/dropout_test.py --label prot0_hold6 --log ~/sandbox/src/gen2_torque_control/dropouts.csv
 ```
 
+## API-only hold test (no ROS)
+
+Kinova support asked whether the drop-outs happen without our ROS 2 package. `tools/api_hold_test.py` holds the arm in torque mode through Kinova's API alone, using the same switch sequence as the bridge (`torque_switch.py`). It polls `GetTrajectoryTorqueMode` every 0.1 s, so every drop gets an exact time, with no need to push the arm to check. `--stream` picks one of two modes:
+
+- `none`: like Kinova's Torque Console. It sets the payload and safety factor, switches to torque mode, and sends no torque commands.
+- `zero`: like the bridge. It streams zero torques at 100 Hz and reads position, velocity and torque every tick. No ripple or gravity corrections are added.
+
+If `none` drops at about the bridge's rate (0.3–0.5 per minute at pose 6), the firmware drops out on its own. If only `zero` drops, our command stream is the trigger.
+
+Stop `gen2_torque_node`, springcontroller and the Development Center or Torque Console first: the SDK allows one USB session at a time. Zero the torque sensors at candle, move to the test pose, then:
+
+```
+python3 tools/api_hold_test.py --stream none --duration 600
+python3 tools/api_hold_test.py --stream zero --duration 600
+```
+
+- The payload defaults to the launch file's `[0.56, 0, 0, -0.159]`. Without a payload the firmware refuses torque mode within a fraction of a second. The Torque Console does this too, silently.
+- The safety rules are the same as `dropout_test.py`. It re-enables only once the arm has been still for 2 s and is within 2° of the start pose. It switches to position mode and stops if a joint moves faster than 20°/s or strays more than 15°. It stops after 20 re-enables, at the end of `--duration`, or on Ctrl-C.
+- A drop within 1 s of enabling counts as a refusal, not a drop-out. Three refusals in a row stop the test.
+- With `--stream none`, the firmware's command-inactivity setting applies. If every enable drops within about 0.25 s, the firmware's setting is "back to position mode". Try `--inactivity-type 1`.
+- At each drop it prints, and appends to `dropouts.csv`, the joint angles, temperatures and the firmware's status flags, read before switching back to position mode. The labels are `api_none` and `api_zero`.
+
 ## Open issue: random torque drop-outs
 
 On arm -0 the firmware leaves torque mode on its own (`GetTrajectoryTorqueMode = 0`) at random times, with the arm still and our commands arriving on time. The cause is unknown. Until it's found, the bridge re-enables automatically (`auto_reenable_per_min`, below), and each drop costs a sag of about 0.5° on joint 2 while the arm is in position mode.
@@ -416,7 +438,7 @@ Ruled out (tests 2026-11-13 to 11-24; data in `dropouts.csv`, gitignored):
 
 Not yet tried:
 - whether the rate depends on pose (only pose 6 has been tested carefully);
-- the firmware version, or Kinova support;
+- the firmware version, or Kinova support (asked 2026-12; `tools/api_hold_test.py` answers their "without your ROS package?" question);
 - reading the firmware's own error log and status flags at each drop. The bridge now logs them (see "Firmware diagnostics" above), but no drop has been captured with them yet.
 
 `~/gen2_bags_analysis/` has the bag analyses: `events.py`, `analyze.py`, `tracking_error.py` and `temp_resid.py`.

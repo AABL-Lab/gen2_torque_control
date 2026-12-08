@@ -1,0 +1,245 @@
+"""api_hold_test.py: decision logic and the hold loop on the fake SDK (no ROS, no arm)."""
+
+import importlib.util
+import os
+import sys
+
+import pytest
+
+from fake_sdk import FakeSdk
+
+spec = importlib.util.spec_from_file_location(
+    "api_hold_test", os.path.join(os.path.dirname(__file__), "..", "tools", "api_hold_test.py"))
+aht = importlib.util.module_from_spec(spec)
+sys.modules["api_hold_test"] = aht          # dataclasses look their module up here
+spec.loader.exec_module(aht)
+
+POSE = [156.0, 152.7, 259.7, 228.7, 337.0, 163.7, 298.5]
+STILL = [0.0] * 7
+
+
+def _enabled(mon, t=0.0):
+    mon.on_joints(POSE, STILL, t)
+    assert mon.tick(t) == "enable"
+    assert mon.on_enable_result(True, t) is None
+    assert mon.state == "enabled"
+
+
+# ── HoldMonitor ───────────────────────────────────────────────────────────────
+
+def test_waits_for_still_arm_before_first_enable():
+    mon = aht.HoldMonitor(60)
+    assert mon.tick(0.0) is None                     # no joints yet
+    mon.on_joints(POSE, [0, 3.0, 0, 0, 0, 0, 0], 0.0)
+    assert mon.tick(0.0) is None                     # moving
+    mon.on_joints(POSE, STILL, 0.1)
+    assert mon.tick(0.1) == "enable"
+
+
+def test_running_drop_counted_and_reenabled_after_settle():
+    mon = aht.HoldMonitor(600, settle_sec=2.0)
+    _enabled(mon)
+    assert mon.on_mode(1, 10.0) is None
+    ev = mon.on_mode(0, 42.0)
+    assert ev.kind == aht.DROP and ev.t_enabled_sec == 42.0
+    assert mon.torque_on_sec == 42.0
+    mon.on_joints(POSE, STILL, 42.1)
+    assert mon.tick(43.0) is None                    # still settling
+    assert mon.tick(44.2) == "enable"
+    mon.on_enable_result(True, 44.3)
+    s = mon.summary()
+    assert s["drops"] == 1 and s["drops_per_min"] == pytest.approx(60 / 42, abs=0.01)
+
+
+def test_drop_right_after_enable_is_a_rejection_not_a_drop():
+    mon = aht.HoldMonitor(600)
+    _enabled(mon)
+    ev = mon.on_mode(0, 0.3)
+    assert ev.kind == aht.REJECT
+    assert mon.summary()["drops"] == 0 and mon.summary()["rejected"] == 1
+
+
+def test_stops_after_rejections_in_a_row():
+    mon = aht.HoldMonitor(600, max_rejects=3, settle_sec=0.0)
+    t = 0.0
+    mon.on_joints(POSE, STILL, t)
+    for i in range(3):
+        assert mon.tick(t) == "enable"
+        mon.on_enable_result(True, t)
+        mon.on_mode(0, t + 0.2)
+        t += 1.0
+    assert mon.tick(t) == "stop"
+    assert "rejecting" in mon.stop_reason and mon.state == "done"
+
+
+def test_a_running_drop_resets_the_rejection_count():
+    mon = aht.HoldMonitor(600, max_rejects=2, settle_sec=0.0)
+    mon.on_joints(POSE, STILL, 0.0)
+    mon.tick(0.0)
+    mon.on_enable_result(False, 0.0)                 # never switched
+    assert mon.rejects_in_a_row == 1
+    assert mon.tick(1.0) == "enable"
+    mon.on_enable_result(True, 1.0)
+    mon.on_mode(0, 30.0)                             # a real drop
+    assert mon.rejects_in_a_row == 0
+    assert mon.tick(31.0) == "enable"
+
+
+def test_fast_joint_disables_and_counts_the_stretch():
+    mon = aht.HoldMonitor(600, max_vel_deg_s=20.0)
+    _enabled(mon)
+    mon.on_joints(POSE, [0, 25.0, 0, 0, 0, 0, 0], 5.0)
+    assert mon.tick(5.0) == "disable"
+    assert mon.torque_on_sec == 5.0 and mon.summary()["drops"] == 0
+    mon.on_disabled()
+    assert mon.state == "done"
+
+
+def test_stray_while_enabled_disables():
+    mon = aht.HoldMonitor(600, stray_deg=15.0)
+    _enabled(mon)
+    moved = list(POSE)
+    moved[1] += 16.0
+    mon.on_joints(moved, STILL, 3.0)
+    assert mon.tick(3.0) == "disable"
+    assert "strayed" in mon.stop_reason
+
+
+def test_no_reenable_if_arm_sagged_past_tolerance():
+    mon = aht.HoldMonitor(600, pose_tol_deg=2.0)
+    _enabled(mon)
+    mon.on_mode(0, 20.0)
+    sagged = list(POSE)
+    sagged[1] -= 3.0
+    mon.on_joints(sagged, STILL, 20.5)
+    assert mon.tick(25.0) == "stop"
+    assert "not re-enabling" in mon.stop_reason
+
+
+def test_duration_reached_disables():
+    mon = aht.HoldMonitor(60)
+    _enabled(mon)
+    mon.on_mode(0, 40.0)
+    mon.on_joints(POSE, STILL, 40.0)
+    assert mon.tick(43.0) == "enable"
+    mon.on_enable_result(True, 43.0)
+    assert mon.tick(62.0) is None                    # 40 + 19 s
+    assert mon.tick(63.5) == "disable"
+    assert mon.torque_on_sec == pytest.approx(60.5)
+
+
+def test_max_reenables():
+    mon = aht.HoldMonitor(600, max_reenables=1, settle_sec=0.0)
+    _enabled(mon)
+    mon.on_mode(0, 10.0)
+    assert mon.tick(10.0) == "enable"                # re-enable 1
+    mon.on_enable_result(True, 10.0)
+    mon.on_mode(0, 20.0)
+    assert mon.tick(20.0) == "stop"
+    assert "re-enables" in mon.stop_reason
+
+
+# ── run_hold on the fake SDK ──────────────────────────────────────────────────
+
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+class DroppingSdk(FakeSdk):
+    """Leaves torque mode on its own at the given clock times."""
+
+    def __init__(self, clock, drop_at):
+        super().__init__()
+        self.position = list(POSE)
+        self.clock = clock
+        self.drop_at = sorted(drop_at)
+        self.torque_cmds_while_enabled = 0
+        self.torque_cmds_while_disabled = 0
+
+    def get_trajectory_torque_mode(self):
+        if self.torque_mode == 1 and self.drop_at and self.clock() >= self.drop_at[0]:
+            self.drop_at.pop(0)
+            self.torque_mode = 0
+        return super().get_trajectory_torque_mode()
+
+    def send_angular_torque_command(self, t):
+        super().send_angular_torque_command(t)
+        if self.torque_mode == 1:
+            self.torque_cmds_while_enabled += 1
+        else:
+            self.torque_cmds_while_disabled += 1
+
+
+def _run(stream, drop_at, duration=60.0):
+    clock = Clock()
+    sdk = DroppingSdk(clock, drop_at)
+    mon = aht.HoldMonitor(duration, settle_sec=2.0)
+    out = []
+    aht.run_hold(sdk, mon, stream, sleep=clock.sleep, clock=clock, say=out.append)
+    return sdk, mon, out
+
+
+@pytest.mark.parametrize("stream", aht.STREAMS)
+def test_hold_counts_drops_and_ends_in_position_mode(stream):
+    sdk, mon, out = _run(stream, drop_at=[10.0, 30.0])
+    s = mon.summary()
+    assert s["drops"] == 2
+    assert s["torque_on_sec"] == pytest.approx(60.0, abs=0.2)
+    assert "60 s of torque-on time reached" in s["stop_reason"]
+    assert sdk.torque_mode == 0
+    assert sdk.calls[-1] == "switch_trajectory_torque(False)"
+    # Each drop gets the firmware's view, taken before the switch to position mode.
+    assert all(e.firmware and e.firmware[0].startswith("status") for e in mon.events)
+    assert any("FIRMWARE after" in line for line in out)
+
+
+def test_none_stream_sends_no_torque_commands():
+    sdk, mon, _ = _run("none", drop_at=[10.0])
+    assert "send_angular_torque_command" not in sdk.calls
+    assert mon.summary()["drops"] == 1
+
+
+def test_zero_stream_sends_at_100hz_only_around_torque_mode():
+    sdk, mon, _ = _run("zero", drop_at=[])
+    # About 100 per second of torque-on time, plus the switch's 10 priming frames.
+    assert sdk.torque_cmds_while_enabled == pytest.approx(6000, rel=0.02)
+    assert sdk.torque_cmds_while_disabled <= 20
+    assert set(sdk.last_torque_cmd) == {0.0}
+
+
+def test_hold_stops_when_firmware_refuses_the_switch():
+    clock = Clock()
+    sdk = DroppingSdk(clock, [])
+    sdk.refuse_torque_mode = True
+    mon = aht.HoldMonitor(60, max_rejects=2, settle_sec=0.5)
+    aht.run_hold(sdk, mon, "none", sleep=clock.sleep, clock=clock, say=lambda s: None)
+    assert mon.summary()["no_switch"] == 2
+    assert "rejecting" in mon.stop_reason
+    assert sdk.torque_mode == 0
+
+
+def test_hold_back_to_position_mode_on_sdk_error():
+    clock = Clock()
+    sdk = DroppingSdk(clock, [])
+    sdk.fail.add("get_sensors_info")
+    mon = aht.HoldMonitor(60)
+    with pytest.raises(Exception):
+        aht.run_hold(sdk, mon, "zero", sleep=clock.sleep, clock=clock, say=lambda s: None)
+    assert sdk.calls[-1] == "switch_trajectory_torque(False)"
+
+
+def test_log_rows(tmp_path):
+    _, mon, _ = _run("none", drop_at=[10.0])
+    path = tmp_path / "dropouts.csv"
+    aht.write_log(str(path), "api_none", mon, {"stream": "none"})
+    rows = path.read_text().splitlines()
+    assert rows[0] == "time,label,event,t_enabled_sec,reason,detail"
+    assert ",api_none,drop,10.0" in rows[1] and ",firmware," in rows[1]
+    assert ",api_none,summary," in rows[2] and "'stream': 'none'" in rows[2]
