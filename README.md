@@ -416,6 +416,7 @@ python3 tools/api_hold_test.py --stream zero --duration 600
 - The safety rules are the same as `dropout_test.py`. It re-enables only once the arm has been still for 2 s and is within 2° of the start pose. It switches to position mode and stops if a joint moves faster than 20°/s or strays more than 15°. It stops after 20 re-enables, at the end of `--duration`, or on Ctrl-C.
 - A drop within 1 s of enabling counts as a refusal, not a drop-out. Three refusals in a row stop the test.
 - With `--stream none`, the firmware's command-inactivity setting applies. If every enable drops within about 0.25 s, the firmware's setting is "back to position mode". Try `--inactivity-type 1`.
+- `--extra gravity,current,mismatch` (or `all`) adds the SDK reads the bridge makes that the plain hold doesn't: `GetAngularTorqueGravityEstimation` at 10 Hz, `GetAngularCurrent` at 1 Hz, and the 5-sample enable check before each switch. On 2026-12-07 at one pose, `none` and `zero` gave 0 drops in 10 minutes each, while the bridge (bare: no corrections, no gripper) dropped at about 3 per minute. These extras are the remaining differences.
 - At each drop it prints, and appends to `dropouts.csv`, the joint angles, temperatures and the firmware's status flags, read before switching back to position mode. The labels are `api_none` and `api_zero`.
 
 ## Open issue: random torque drop-outs

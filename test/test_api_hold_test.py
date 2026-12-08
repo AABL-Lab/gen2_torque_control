@@ -177,12 +177,13 @@ class DroppingSdk(FakeSdk):
             self.torque_cmds_while_disabled += 1
 
 
-def _run(stream, drop_at, duration=60.0):
+def _run(stream, drop_at, duration=60.0, extras=frozenset()):
     clock = Clock()
     sdk = DroppingSdk(clock, drop_at)
     mon = aht.HoldMonitor(duration, settle_sec=2.0)
     out = []
-    aht.run_hold(sdk, mon, stream, sleep=clock.sleep, clock=clock, say=out.append)
+    aht.run_hold(sdk, mon, stream, sleep=clock.sleep, clock=clock, say=out.append,
+                 extras=extras)
     return sdk, mon, out
 
 
@@ -244,3 +245,26 @@ def test_log_rows(tmp_path):
     assert ",api_none,drop,10.0" in rows[1] and ",firmware," in rows[1]
     assert ",api_none,summary," in rows[2] and "'stream': 'none'" in rows[2]
     assert "'start_pose_deg': [156.0, 152.7" in rows[2]
+
+
+def test_no_extra_reads_by_default():
+    sdk, _, _ = _run("zero", drop_at=[])
+    assert "get_angular_torque_gravity_estimation" not in sdk.calls
+    assert "get_angular_current" not in sdk.calls
+
+
+def test_extra_reads_match_the_bridge_rates():
+    sdk, _, _ = _run("zero", drop_at=[20.0], extras=frozenset(aht.EXTRAS))
+    grav = sdk.calls.count("get_angular_torque_gravity_estimation")
+    # 10 Hz over ~62 s of loop time, plus 5 before each of the 2 enables.
+    assert grav == pytest.approx(620 + 10, rel=0.03)
+    assert sdk.calls.count("get_angular_current") == pytest.approx(62, abs=3)
+    # The enable-check burst comes right before each switch.
+    i = sdk.calls.index("switch_trajectory_torque(True)")
+    burst = [c for c in sdk.calls[:i][-40:] if c.startswith("get_angular_torque_gravity")]
+    assert len(burst) >= 5
+
+
+def test_unknown_extra_rejected():
+    with pytest.raises(ValueError):
+        _run("zero", drop_at=[], extras=frozenset({"bogus"}))

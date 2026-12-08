@@ -71,6 +71,14 @@ TICK_SEC = {"zero": 0.01, "none": 0.05}   # loop period per stream
 MODE_POLL_SEC = 0.1                       # bridge: mode_check_every 10 ticks at 100 Hz
 TEMPS_POLL_SEC = 1.0                      # bridge: diagnostics_every 100 ticks
 CONFIRM_SEC = 2.0                         # bridge: torque_mode_confirm_sec
+GRAVITY_POLL_SEC = 0.1                    # bridge: gravity_estimate_every 10 ticks
+MISMATCH_SAMPLES = 5                      # bridge: ENABLE_MISMATCH_SAMPLES
+# SDK reads the bridge makes that the plain hold doesn't (--extra):
+#   gravity  -- GetAngularTorqueGravityEstimation every 0.1 s, in every mode
+#   current  -- GetAngularCurrent every 1 s (with the diagnostics read)
+#   mismatch -- 5 x (GetAngularForce + GetAngularTorqueGravityEstimation)
+#               just before each switch to torque mode (the enable check)
+EXTRAS = ("gravity", "current", "mismatch")
 
 DROP = "firmware"       # left torque mode while running
 REJECT = "rejected"     # left torque mode within reject_sec of enabling
@@ -271,17 +279,21 @@ def run_hold(sdk, mon: HoldMonitor, stream: str,
              sleep: Callable[[float], None] = time.sleep,
              clock: Callable[[], float] = time.perf_counter,
              say: Callable[[str], None] = print,
-             report_every_sec: float = 30.0) -> None:
+             report_every_sec: float = 30.0,
+             extras: frozenset = frozenset()) -> None:
     """The hold loop. The caller has connected, configured and checked the
     arm; this always leaves it in position mode."""
     if stream not in STREAMS:
         raise ValueError(f"stream must be one of {STREAMS}")
+    unknown = set(extras) - set(EXTRAS)
+    if unknown:
+        raise ValueError(f"unknown extras {sorted(unknown)}; choose from {EXTRAS}")
     zeros = [0.0] * N_JOINTS
     fw = FirmwareMonitor()
     for line in fw.baseline(sdk):
         say(f"  {line}")
     tick = TICK_SEC[stream]
-    next_mode = next_temps = next_report = clock()
+    next_mode = next_temps = next_report = next_grav = clock()
     try:
         while mon.state != "done":
             now = clock()
@@ -290,9 +302,15 @@ def run_hold(sdk, mon: HoldMonitor, stream: str,
                 sdk.get_angular_force()           # the bridge reads it every tick
             pos, vel = read_joints(sdk)
             mon.on_joints(pos, vel, now)
+            if "gravity" in extras and now >= next_grav:
+                # A fixed 10 Hz schedule, like the bridge's tick count (no slip).
+                next_grav = max(next_grav + GRAVITY_POLL_SEC, now)
+                sdk.get_angular_torque_gravity_estimation()
             if now >= next_temps:
                 next_temps = now + TEMPS_POLL_SEC
                 mon.on_temps(sdk.get_sensors_info()["actuator_temp_c"])
+                if "current" in extras:
+                    sdk.get_angular_current()
             if mon.state == "enabled" and now >= next_mode:
                 next_mode = now + MODE_POLL_SEC
                 ev = mon.on_mode(sdk.get_trajectory_torque_mode(), now)
@@ -309,6 +327,10 @@ def run_hold(sdk, mon: HoldMonitor, stream: str,
                         say(f"    {line}")
             action = mon.tick(now)
             if action == "enable":
+                if "mismatch" in extras:
+                    for _ in range(MISMATCH_SAMPLES):
+                        sdk.get_angular_force()
+                        sdk.get_angular_torque_gravity_estimation()
                 ok = (switch_and_confirm(sdk, N_JOINTS, CONFIRM_SEC, sleep=sleep, clock=clock).ok
                       if stream == "zero" else
                       switch_quiet(sdk, CONFIRM_SEC, sleep=sleep, clock=clock))
@@ -358,6 +380,9 @@ def main() -> None:
     ap.add_argument("--stream", choices=STREAMS, required=True,
                     help="none: no torque commands (like the Torque Console); "
                          "zero: zero torques at 100 Hz (like the bridge)")
+    ap.add_argument("--extra", default="",
+                    help="comma-separated bridge reads to add: " + ", ".join(EXTRAS)
+                         + ", or all (see EXTRAS in the source)")
     ap.add_argument("--duration", type=float, default=600.0,
                     help="torque-on time to accumulate, s (default 600)")
     ap.add_argument("--label", default="", help="default: api_<stream>")
@@ -383,7 +408,11 @@ def main() -> None:
     ap.add_argument("--yes", action="store_true", help="don't wait for Enter before enabling")
     ap.add_argument("--lib-dir", default="")
     args = ap.parse_args()
-    label = args.label or f"api_{args.stream}"
+    extras = frozenset(EXTRAS if args.extra.strip() == "all" else
+                       (x.strip() for x in args.extra.split(",") if x.strip()))
+    if extras - set(EXTRAS):
+        sys.exit(f"--extra: unknown {sorted(extras - set(EXTRAS))}; choose from {EXTRAS}")
+    label = args.label or "_".join(["api", args.stream, *sorted(extras)])
 
     from gen2_torque_control.kinova_sdk import (
         ROBOT_TYPE_NAMES, KinovaSdk, reexec_with_ld_library_path, resolve_lib_dir,
@@ -419,12 +448,13 @@ def main() -> None:
             robot_protection=None if args.robot_protection < 0 else args.robot_protection)
         print(f"[{label}] stream {args.stream}; start pose (deg) {[round(p, 1) for p in pos]}; "
               f"payload {args.payload}; safety factor {args.safety_factor}; "
-              f"inactivity type {args.inactivity_type}; window {args.duration:.0f} s torque-on.")
+              f"inactivity type {args.inactivity_type}; extra reads "
+              f"{sorted(extras) or 'none'}; window {args.duration:.0f} s torque-on.")
         if not args.yes:
             input("Hand near the arm, E-STOP ready? Press Enter to start (Ctrl-C stops "
                   "at any time)... ")
         configure(sdk, setup)
-        run_hold(sdk, mon, args.stream)
+        run_hold(sdk, mon, args.stream, extras=extras)
     finally:
         try:
             sdk.switch_trajectory_torque(False)
@@ -438,7 +468,7 @@ def main() -> None:
     print(f"  actuator temps (C) at start {s['temps_start_c']}, at end {s['temps_end_c']}")
     if args.log:
         write_log(args.log, label, mon,
-                  {"stream": args.stream, "payload": args.payload,
+                  {"stream": args.stream, "extras": sorted(extras), "payload": args.payload,
                    "safety_factor": args.safety_factor,
                    "inactivity_type": args.inactivity_type})
         print(f"Appended to {os.path.abspath(args.log)}.")
