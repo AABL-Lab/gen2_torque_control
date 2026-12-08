@@ -243,3 +243,4 @@ def test_log_rows(tmp_path):
     assert rows[0] == "time,label,event,t_enabled_sec,reason,detail"
     assert ",api_none,drop,10.0" in rows[1] and ",firmware," in rows[1]
     assert ",api_none,summary," in rows[2] and "'stream': 'none'" in rows[2]
+    assert "'start_pose_deg': [156.0, 152.7" in rows[2]

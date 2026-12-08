@@ -237,6 +237,8 @@ class HoldMonitor:
             "mean_sec_to_drop": (round(sum(e.t_enabled_sec for e in drops) / len(drops), 1)
                                  if drops else None),
             "stop_reason": self.stop_reason,
+            "start_pose_deg": ([round(p, 1) for p in self.start_pose]
+                               if self.start_pose else None),
             "temps_start_c": self.temps_first,
             "temps_end_c": self.temps_last,
         }
