@@ -317,6 +317,7 @@ def run_hold(sdk, mon: HoldMonitor, stream: str,
                 else:
                     say(f"  torque mode ON (enable {mon.enables})")
                 next_mode = clock() + MODE_POLL_SEC
+                next_report = clock() + report_every_sec
             elif action == "disable":
                 sdk.switch_trajectory_torque(False)
                 mon.on_disabled()
