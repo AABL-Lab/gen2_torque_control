@@ -268,3 +268,50 @@ def test_extra_reads_match_the_bridge_rates():
 def test_unknown_extra_rejected():
     with pytest.raises(ValueError):
         _run("zero", drop_at=[], extras=frozenset({"bogus"}))
+
+
+class SlowSdk(DroppingSdk):
+    """Every SDK call takes call_sec of (fake) time, as USB round trips do."""
+
+    def __init__(self, clock, call_sec):
+        super().__init__(clock, [])
+        self.call_sec = call_sec
+
+    def _rec(self, name):
+        self.clock.t += self.call_sec
+        super()._rec(name)
+
+
+def _timed(timing, call_sec=0.0015):
+    clock = Clock()
+    sdk = SlowSdk(clock, call_sec)
+    mon = aht.HoldMonitor(30.0)
+    stats = aht.run_hold(sdk, mon, "zero", sleep=clock.sleep, clock=clock,
+                         say=lambda s: None, timing=timing)
+    sends = sdk.calls.count("send_angular_torque_command")
+    return stats, sends
+
+
+def test_fixed_timing_keeps_100hz_with_slow_calls():
+    stats, sends = _timed("fixed")
+    assert stats.hz() == pytest.approx(100.0, abs=1.0)
+    assert sends == pytest.approx(3000, rel=0.02)
+
+
+def test_after_work_timing_runs_slower():
+    stats, _ = _timed("after-work")
+    # 4 calls x 1.5 ms per pass on top of the 10 ms sleep: about 62 Hz.
+    assert stats.hz() == pytest.approx(62.5, abs=2.0)
+
+
+def test_fixed_timing_reports_when_it_cannot_keep_up():
+    stats, sends = _timed("fixed", call_sec=0.004)  # >= 16 ms of calls per pass
+    # Runs as fast as the calls allow (no catch-up burst above that), and
+    # says every pass was late.
+    assert 55.0 < stats.hz() < 63.0
+    assert stats.late == stats.ticks
+
+
+def test_unknown_timing_rejected():
+    with pytest.raises(ValueError):
+        aht.run_hold(FakeSdk(), aht.HoldMonitor(1), "zero", timing="bogus")

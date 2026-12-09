@@ -79,6 +79,35 @@ MISMATCH_SAMPLES = 5                      # bridge: ENABLE_MISMATCH_SAMPLES
 #   mismatch -- 5 x (GetAngularForce + GetAngularTorqueGravityEstimation)
 #               just before each switch to torque mode (the enable check)
 EXTRAS = ("gravity", "current", "mismatch")
+# Loop timing (--timing): "fixed" keeps a true 100 Hz schedule like the
+# bridge's control loop; "after-work" sleeps a full tick after each pass, so
+# the real rate is lower by the SDK calls' time (how every run before
+# 2026-12-08 worked).
+TIMINGS = ("fixed", "after-work")
+
+
+@dataclass
+class LoopStats:
+    """Achieved loop rate while in torque mode."""
+    ticks: int = 0
+    seconds: float = 0.0
+    max_period_sec: float = 0.0
+    late: int = 0              # passes that started more than half a tick late
+
+    def add(self, period: float, tick: float) -> None:
+        self.ticks += 1
+        self.seconds += period
+        self.max_period_sec = max(self.max_period_sec, period)
+        if period > 1.5 * tick:
+            self.late += 1
+
+    def hz(self) -> Optional[float]:
+        return round(self.ticks / self.seconds, 1) if self.seconds > 0 else None
+
+    def as_dict(self) -> dict:
+        return {"loop_hz": self.hz(), "max_period_ms": round(self.max_period_sec * 1e3, 1),
+                "late_ticks": self.late}
+
 
 DROP = "firmware"       # left torque mode while running
 REJECT = "rejected"     # left torque mode within reject_sec of enabling
@@ -280,23 +309,32 @@ def run_hold(sdk, mon: HoldMonitor, stream: str,
              clock: Callable[[], float] = time.perf_counter,
              say: Callable[[str], None] = print,
              report_every_sec: float = 30.0,
-             extras: frozenset = frozenset()) -> None:
+             extras: frozenset = frozenset(),
+             timing: str = "fixed") -> LoopStats:
     """The hold loop. The caller has connected, configured and checked the
-    arm; this always leaves it in position mode."""
+    arm; this always leaves it in position mode. Returns the loop rate
+    achieved while in torque mode."""
     if stream not in STREAMS:
         raise ValueError(f"stream must be one of {STREAMS}")
     unknown = set(extras) - set(EXTRAS)
     if unknown:
         raise ValueError(f"unknown extras {sorted(unknown)}; choose from {EXTRAS}")
+    if timing not in TIMINGS:
+        raise ValueError(f"timing must be one of {TIMINGS}")
+    stats = LoopStats()
     zeros = [0.0] * N_JOINTS
     fw = FirmwareMonitor()
     for line in fw.baseline(sdk):
         say(f"  {line}")
     tick = TICK_SEC[stream]
-    next_mode = next_temps = next_report = next_grav = clock()
+    next_mode = next_temps = next_report = next_grav = next_tick = clock()
+    last_start = None
     try:
         while mon.state != "done":
             now = clock()
+            if mon.state == "enabled" and last_start is not None:
+                stats.add(now - last_start, tick)
+            last_start = now if mon.state == "enabled" else None
             if stream == "zero" and mon.state == "enabled":
                 sdk.send_angular_torque_command(zeros)
                 sdk.get_angular_force()           # the bridge reads it every tick
@@ -350,13 +388,23 @@ def run_hold(sdk, mon: HoldMonitor, stream: str,
             if mon.state == "enabled" and now >= next_report:
                 next_report = now + report_every_sec
                 say(f"  ... {mon.torque_on(now):.0f} s torque-on, "
-                    f"{sum(e.kind == DROP for e in mon.events)} drop(s)")
-            sleep(tick)
+                    f"{sum(e.kind == DROP for e in mon.events)} drop(s), "
+                    f"loop {stats.hz()} Hz")
+            if timing == "fixed":
+                next_tick += tick
+                delay = next_tick - clock()
+                if delay > 0:
+                    sleep(delay)
+                else:
+                    next_tick = clock()       # behind: don't burst to catch up
+            else:
+                sleep(tick)
     except KeyboardInterrupt:
         say("\nInterrupted.")
         mon._stop("interrupted", clock())
     finally:
         sdk.switch_trajectory_torque(False)
+    return stats
 
 
 def write_log(path: str, label: str, mon: HoldMonitor, extra: dict) -> None:
@@ -383,6 +431,10 @@ def main() -> None:
     ap.add_argument("--extra", default="",
                     help="comma-separated bridge reads to add: " + ", ".join(EXTRAS)
                          + ", or all (see EXTRAS in the source)")
+    ap.add_argument("--timing", choices=TIMINGS, default="fixed",
+                    help="fixed (default): a true 100 Hz loop like the bridge's; "
+                         "after-work: sleep a full tick after each pass, as runs before "
+                         "2026-12-08 did")
     ap.add_argument("--duration", type=float, default=600.0,
                     help="torque-on time to accumulate, s (default 600)")
     ap.add_argument("--label", default="", help="default: api_<stream>")
@@ -412,7 +464,8 @@ def main() -> None:
                        (x.strip() for x in args.extra.split(",") if x.strip()))
     if extras - set(EXTRAS):
         sys.exit(f"--extra: unknown {sorted(extras - set(EXTRAS))}; choose from {EXTRAS}")
-    label = args.label or "_".join(["api", args.stream, *sorted(extras)])
+    label = args.label or "_".join(["api", args.stream, *sorted(extras),
+                                    *(["afterwork"] if args.timing == "after-work" else [])])
 
     from gen2_torque_control.kinova_sdk import (
         ROBOT_TYPE_NAMES, KinovaSdk, reexec_with_ld_library_path, resolve_lib_dir,
@@ -423,6 +476,7 @@ def main() -> None:
     # Same connect sequence as the bridge (controller._connect).
     sdk.get_api_version()
     sdk.init_api()
+    stats = None
     mon = HoldMonitor(args.duration, args.max_reenables, args.settle_sec, args.still_deg_s,
                       args.pose_tol_deg, args.max_vel_deg_s, args.stray_deg,
                       args.reject_sec, args.max_rejects)
@@ -449,12 +503,13 @@ def main() -> None:
         print(f"[{label}] stream {args.stream}; start pose (deg) {[round(p, 1) for p in pos]}; "
               f"payload {args.payload}; safety factor {args.safety_factor}; "
               f"inactivity type {args.inactivity_type}; extra reads "
-              f"{sorted(extras) or 'none'}; window {args.duration:.0f} s torque-on.")
+              f"{sorted(extras) or 'none'}; timing {args.timing}; "
+              f"window {args.duration:.0f} s torque-on.")
         if not args.yes:
             input("Hand near the arm, E-STOP ready? Press Enter to start (Ctrl-C stops "
                   "at any time)... ")
         configure(sdk, setup)
-        run_hold(sdk, mon, args.stream, extras=extras)
+        stats = run_hold(sdk, mon, args.stream, extras=extras, timing=args.timing)
     finally:
         try:
             sdk.switch_trajectory_torque(False)
@@ -462,15 +517,19 @@ def main() -> None:
             sdk.close_api()
 
     s = mon.summary()
+    loop = stats.as_dict() if stats else {}
     print(f"\n[{label}] {s['torque_on_sec']} s torque-on: {s['drops']} drop(s) "
           f"({s['drops_per_min']}/min, mean {s['mean_sec_to_drop']} s to drop), "
           f"{s['rejected']} refused at enable. Stopped: {s['stop_reason']}.")
     print(f"  actuator temps (C) at start {s['temps_start_c']}, at end {s['temps_end_c']}")
+    print(f"  loop in torque mode: {loop.get('loop_hz')} Hz, longest gap "
+          f"{loop.get('max_period_ms')} ms, {loop.get('late_ticks')} late tick(s)")
     if args.log:
         write_log(args.log, label, mon,
                   {"stream": args.stream, "extras": sorted(extras), "payload": args.payload,
                    "safety_factor": args.safety_factor,
-                   "inactivity_type": args.inactivity_type})
+                   "inactivity_type": args.inactivity_type, "timing": args.timing,
+                   **loop})
         print(f"Appended to {os.path.abspath(args.log)}.")
 
 
