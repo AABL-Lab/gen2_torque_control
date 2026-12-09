@@ -479,3 +479,15 @@ def test_safety_stop_prints_the_lead_up():
     assert any(line.startswith("  STOPPED: the arm strayed") and "joint 2 -" in line
                for line in out)
     assert any("drift_deg" in line for line in out)
+
+
+def test_other_arm_users_finds_the_bridge(tmp_path):
+    for pid, cmd in [("100", b"/usr/bin/python3\0/opt/.../gen2_torque_node\0--ros-args"),
+                     ("200", b"bash\0"),
+                     ("300", b"python3\0tools/api_hold_test.py\0--stream\0zero"),
+                     ("400", b"python3\0tools/dropout_test.py")]:
+        (tmp_path / pid).mkdir()
+        (tmp_path / pid / "cmdline").write_bytes(cmd)
+    (tmp_path / "self").mkdir()
+    found = aht.other_arm_users(str(tmp_path), me=300)
+    assert found == [(100, "gen2_torque_node")]

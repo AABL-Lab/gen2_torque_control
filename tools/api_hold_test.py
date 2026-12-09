@@ -506,6 +506,35 @@ def run_hold(sdk, mon: HoldMonitor, stream: str,
     return stats
 
 
+# Programs that open the arm's USB themselves. The SDK allows one session at
+# a time; a second one gets errors such as 1015 (ERROR_NO_DEVICE_FOUND).
+OTHER_ARM_USERS = ("gen2_torque_node", "DevelopmentCenter", "TorqueConsole",
+                   "api_hold_test.py", "torque_switch_probe.py", "joint_sweep.py")
+
+
+def other_arm_users(proc_dir: str = "/proc", me: Optional[int] = None) -> list:
+    """(pid, name) of running programs that would share the arm's USB."""
+    me = os.getpid() if me is None else me
+    found = []
+    try:
+        pids = [d for d in os.listdir(proc_dir) if d.isdigit()]
+    except OSError:
+        return found
+    for pid in pids:
+        if int(pid) == me:
+            continue
+        try:
+            with open(os.path.join(proc_dir, pid, "cmdline"), "rb") as f:
+                cmd = f.read().replace(b"\0", b" ").decode(errors="replace")
+        except OSError:
+            continue
+        for name in OTHER_ARM_USERS:
+            if name in cmd:
+                found.append((int(pid), name))
+                break
+    return found
+
+
 def write_log(path: str, label: str, mon: HoldMonitor, extra: dict) -> None:
     new = not os.path.exists(path)
     with open(path, "a", newline="") as f:
@@ -576,6 +605,12 @@ def main() -> None:
                                     *([f"read{args.read_every}"] if args.read_every > 1
                                       else [])])
 
+    others = other_arm_users()
+    if others:
+        sys.exit("Something else is using the arm: "
+                 + ", ".join(f"{n} (pid {p})" for p, n in others)
+                 + ". Stop it first -- this test talks to the arm directly, and two "
+                 "programs on one USB session give SDK errors (e.g. 1015).")
     from gen2_torque_control.kinova_sdk import (
         ROBOT_TYPE_NAMES, KinovaSdk, reexec_with_ld_library_path, resolve_lib_dir,
     )
