@@ -21,6 +21,7 @@ def _bridge_node(context, *args, **kwargs):
         output="screen",
         parameters=[{
             "kinova_lib_dir": lib_dir,
+            "control_rate_hz": float(LaunchConfiguration("control_rate_hz").perform(context)),
             "gravity_payload": LaunchConfiguration("gravity_payload"),
             "torque_correction_file": LaunchConfiguration("torque_correction_file"),
             "torque_correction_scale": float(
@@ -59,6 +60,11 @@ def generate_launch_description():
             description="Directory holding USBCommandLayerUbuntu.so / USBCommLayerUbuntu.so. "
                         "Empty: this package's installed copy "
                         "(see kinova_sdk.candidate_lib_dirs)."),
+        DeclareLaunchArgument(
+            "control_rate_hz", default_value="100.0",
+            description="Torque command and feedback rate, Hz. On arm -0 the firmware drops "
+                        "out of torque mode at random with commands at 100 Hz, and not at "
+                        "50 Hz (tools/api_hold_test.py, 2026-12-09; see README)."),
         DeclareLaunchArgument(
             "gravity_payload", default_value="[0.56, 0.0, 0.0, -0.159]",
             description="Firmware gravity payload [mass_kg, com_x, com_y, com_z]. Default: "
