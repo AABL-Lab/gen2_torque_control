@@ -349,3 +349,52 @@ def test_drop_event_carries_lead_up_and_start_status():
     assert ev.lead_up["drift_deg"] == [0.0] * 7
     assert any(line.startswith("  status at start") for line in out)
     assert any("drift_deg" in line for line in out)
+
+
+def _counted(read_every=1, rate_hz=None, call_sec=0.0015):
+    clock = Clock()
+    sdk = SlowSdk(clock, call_sec)
+    mon = aht.HoldMonitor(30.0)
+    stats = aht.run_hold(sdk, mon, "zero", sleep=clock.sleep, clock=clock,
+                         say=lambda s: None, rate_hz=rate_hz, read_every=read_every)
+    return sdk, mon, stats
+
+
+def test_read_every_keeps_commands_at_100hz_and_cuts_reads():
+    sdk, mon, stats = _counted(read_every=5)
+    sends = sdk.calls.count("send_angular_torque_command")
+    assert stats.hz() == pytest.approx(100.0, abs=1.0)
+    assert sends == pytest.approx(3000, rel=0.02)
+    assert sdk.calls.count("get_angular_force") == pytest.approx(sends / 5, rel=0.05)
+    # Position reads: 1 in 5 while in torque mode, plus every pass outside it.
+    assert sdk.calls.count("get_angular_position") < sends / 4
+    assert mon.summary()["torque_on_sec"] == pytest.approx(30.0, abs=0.1)
+
+
+def test_rate_hz_sets_the_loop_rate():
+    sdk, _, stats = _counted(rate_hz=50.0)
+    assert stats.hz() == pytest.approx(50.0, abs=0.5)
+    assert sdk.calls.count("send_angular_torque_command") == pytest.approx(1500, rel=0.02)
+
+
+def test_safety_checks_still_run_with_sparse_reads():
+    clock = Clock()
+    sdk = SlowSdk(clock, 0.0)
+    mon = aht.HoldMonitor(30.0, max_vel_deg_s=20.0)
+    orig = sdk.get_angular_velocity
+
+    def fast_after_5s():
+        v = orig()
+        if clock() > 5.0:
+            v[1] = 30.0
+        return v
+    sdk.get_angular_velocity = fast_after_5s
+    aht.run_hold(sdk, mon, "zero", sleep=clock.sleep, clock=clock, say=lambda s: None,
+                 read_every=10)
+    assert "faster than" in mon.stop_reason
+    assert 4.8 < mon.torque_on_sec < 5.2              # caught within one read period
+
+
+def test_read_every_out_of_range_rejected():
+    with pytest.raises(ValueError):
+        aht.run_hold(FakeSdk(), aht.HoldMonitor(1), "zero", read_every=11)

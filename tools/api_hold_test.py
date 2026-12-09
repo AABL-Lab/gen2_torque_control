@@ -85,6 +85,9 @@ EXTRAS = ("gravity", "current", "mismatch")
 # the real rate is lower by the SDK calls' time (how every run before
 # 2026-12-08 worked).
 TIMINGS = ("fixed", "after-work")
+# --read-every: at most every 10th pass (10 Hz at 100 Hz), so the speed and
+# stray checks still run often.
+MAX_READ_EVERY = 10
 
 
 @dataclass
@@ -343,7 +346,9 @@ def run_hold(sdk, mon: HoldMonitor, stream: str,
              say: Callable[[str], None] = print,
              report_every_sec: float = 30.0,
              extras: frozenset = frozenset(),
-             timing: str = "fixed") -> LoopStats:
+             timing: str = "fixed",
+             rate_hz: Optional[float] = None,
+             read_every: int = 1) -> LoopStats:
     """The hold loop. The caller has connected, configured and checked the
     arm; this always leaves it in position mode. Returns the loop rate
     achieved while in torque mode."""
@@ -361,7 +366,11 @@ def run_hold(sdk, mon: HoldMonitor, stream: str,
         say(f"  {line}")
     say(f"  status at start {fw.status}")
     history: deque = deque()
-    tick = TICK_SEC[stream]
+    tick = 1.0 / rate_hz if rate_hz else TICK_SEC[stream]
+    if not 1 <= read_every <= MAX_READ_EVERY:
+        raise ValueError(f"read_every must be 1..{MAX_READ_EVERY}")
+    loop_i = 0
+    pos = vel = None
     next_mode = next_temps = next_report = next_grav = next_tick = clock()
     last_start = None
     try:
@@ -370,17 +379,22 @@ def run_hold(sdk, mon: HoldMonitor, stream: str,
             if mon.state == "enabled" and last_start is not None:
                 stats.add(now - last_start, tick)
             last_start = now if mon.state == "enabled" else None
+            # Joint reads on every pass, or only every read_every-th pass
+            # while in torque mode (out of it, always: settling needs them).
+            do_read = mon.state != "enabled" or loop_i % read_every == 0
+            loop_i += 1
+            eff = None
             if stream == "zero" and mon.state == "enabled":
                 sdk.send_angular_torque_command(zeros)
-                eff = sdk.get_angular_force()[:N_JOINTS]   # the bridge reads it every tick
-            else:
-                eff = None
-            pos, vel = read_joints(sdk)
-            if mon.state == "enabled":
-                history.append((now, pos, vel, eff))
-                while history and now - history[0][0] > HISTORY_SEC:
-                    history.popleft()
-            mon.on_joints(pos, vel, now)
+                if do_read:
+                    eff = sdk.get_angular_force()[:N_JOINTS]   # the bridge reads it every tick
+            if do_read or pos is None:
+                pos, vel = read_joints(sdk)
+                mon.on_joints(pos, vel, now)
+                if mon.state == "enabled":
+                    history.append((now, pos, vel, eff))
+                    while history and now - history[0][0] > HISTORY_SEC:
+                        history.popleft()
             if "gravity" in extras and now >= next_grav:
                 # A fixed 10 Hz schedule, like the bridge's tick count (no slip).
                 next_grav = max(next_grav + GRAVITY_POLL_SEC, now)
@@ -476,6 +490,11 @@ def main() -> None:
     ap.add_argument("--extra", default="",
                     help="comma-separated bridge reads to add: " + ", ".join(EXTRAS)
                          + ", or all (see EXTRAS in the source)")
+    ap.add_argument("--rate-hz", type=float, default=0.0,
+                    help="loop rate; 0 (default): 100 Hz for zero, 20 Hz for none")
+    ap.add_argument("--read-every", type=int, default=1,
+                    help=f"in torque mode, read force/position/velocity only every Nth "
+                         f"pass (1..{MAX_READ_EVERY}); commands still go every pass")
     ap.add_argument("--timing", choices=TIMINGS, default="fixed",
                     help="fixed (default): a true 100 Hz loop like the bridge's; "
                          "after-work: sleep a full tick after each pass, as runs before "
@@ -510,7 +529,10 @@ def main() -> None:
     if extras - set(EXTRAS):
         sys.exit(f"--extra: unknown {sorted(extras - set(EXTRAS))}; choose from {EXTRAS}")
     label = args.label or "_".join(["api", args.stream, *sorted(extras),
-                                    *(["afterwork"] if args.timing == "after-work" else [])])
+                                    *(["afterwork"] if args.timing == "after-work" else []),
+                                    *([f"{args.rate_hz:g}hz"] if args.rate_hz else []),
+                                    *([f"read{args.read_every}"] if args.read_every > 1
+                                      else [])])
 
     from gen2_torque_control.kinova_sdk import (
         ROBOT_TYPE_NAMES, KinovaSdk, reexec_with_ld_library_path, resolve_lib_dir,
@@ -549,12 +571,14 @@ def main() -> None:
               f"payload {args.payload}; safety factor {args.safety_factor}; "
               f"inactivity type {args.inactivity_type}; extra reads "
               f"{sorted(extras) or 'none'}; timing {args.timing}; "
+              f"rate {args.rate_hz or 'default'} Hz; reads every {args.read_every} pass(es); "
               f"window {args.duration:.0f} s torque-on.")
         if not args.yes:
             input("Hand near the arm, E-STOP ready? Press Enter to start (Ctrl-C stops "
                   "at any time)... ")
         configure(sdk, setup)
-        stats = run_hold(sdk, mon, args.stream, extras=extras, timing=args.timing)
+        stats = run_hold(sdk, mon, args.stream, extras=extras, timing=args.timing,
+                         rate_hz=args.rate_hz or None, read_every=args.read_every)
     finally:
         try:
             sdk.switch_trajectory_torque(False)
@@ -574,6 +598,7 @@ def main() -> None:
                   {"stream": args.stream, "extras": sorted(extras), "payload": args.payload,
                    "safety_factor": args.safety_factor,
                    "inactivity_type": args.inactivity_type, "timing": args.timing,
+                   "rate_hz": args.rate_hz or None, "read_every": args.read_every,
                    **loop})
         print(f"Appended to {os.path.abspath(args.log)}.")
 
