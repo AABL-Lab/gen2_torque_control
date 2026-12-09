@@ -60,6 +60,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from gen2_torque_control.controller import kinova_velocity_to_deg_s  # noqa: E402
 from gen2_torque_control.firmware_diag import FirmwareMonitor  # noqa: E402
+from gen2_torque_control.kinova_sdk import KinovaSdkError  # noqa: E402
 from gen2_torque_control.torque_switch import (  # noqa: E402
     TORQUE_MODE, TorqueSetup, configure, switch_and_confirm,
 )
@@ -85,6 +86,7 @@ EXTRAS = ("gravity", "current", "mismatch")
 # the real rate is lower by the SDK calls' time (how every run before
 # 2026-12-08 worked).
 TIMINGS = ("fixed", "after-work")
+MAX_SDK_ERRORS_IN_A_ROW = 5               # bridge: sdk_error_disconnect_count
 # --read-every: at most every 10th pass (10 Hz at 100 Hz), so the speed and
 # stray checks still run often.
 MAX_READ_EVERY = 10
@@ -189,6 +191,7 @@ class HoldMonitor:
     enables: int = 0
     rejects_in_a_row: int = 0
     events: list = field(default_factory=list)
+    sdk_errors: list = field(default_factory=list)  # run_hold: every KinovaSdkError
     stop_reason: str = ""
     temps_first: Optional[list] = None
     temps_last: Optional[list] = None
@@ -327,6 +330,7 @@ class HoldMonitor:
             "mean_sec_to_drop": (round(sum(e.t_enabled_sec for e in drops) / len(drops), 1)
                                  if drops else None),
             "stop_reason": self.stop_reason,
+            "sdk_errors": len(self.sdk_errors),
             "start_pose_deg": ([round(p, 1) for p in self.start_pose]
                                if self.start_pose else None),
             "temps_start_c": self.temps_first,
@@ -387,6 +391,7 @@ def run_hold(sdk, mon: HoldMonitor, stream: str,
     if not 1 <= read_every <= MAX_READ_EVERY:
         raise ValueError(f"read_every must be 1..{MAX_READ_EVERY}")
     loop_i = 0
+    sdk_errors_in_a_row = 0
     pos = vel = None
     next_mode = next_temps = next_report = next_grav = next_tick = clock()
     last_start = None
@@ -396,74 +401,89 @@ def run_hold(sdk, mon: HoldMonitor, stream: str,
             if mon.state == "enabled" and last_start is not None:
                 stats.add(now - last_start, tick)
             last_start = now if mon.state == "enabled" else None
-            # Joint reads on every pass, or only every read_every-th pass
-            # while in torque mode (out of it, always: settling needs them).
-            do_read = mon.state != "enabled" or loop_i % read_every == 0
-            loop_i += 1
-            eff = None
-            if stream == "zero" and mon.state == "enabled":
-                sdk.send_angular_torque_command(zeros)
-                if do_read:
-                    eff = sdk.get_angular_force()[:N_JOINTS]   # the bridge reads it every tick
-            if do_read or pos is None:
-                pos, vel = read_joints(sdk)
-                mon.on_joints(pos, vel, now)
-                if mon.state == "enabled":
-                    history.append((now, pos, vel, eff))
-                    while history and now - history[0][0] > HISTORY_SEC:
-                        history.popleft()
-            if "gravity" in extras and now >= next_grav:
-                # A fixed 10 Hz schedule, like the bridge's tick count (no slip).
-                next_grav = max(next_grav + GRAVITY_POLL_SEC, now)
-                sdk.get_angular_torque_gravity_estimation()
-            if now >= next_temps:
-                next_temps = now + TEMPS_POLL_SEC
-                mon.on_temps(sdk.get_sensors_info()["actuator_temp_c"])
-                if "current" in extras:
-                    sdk.get_angular_current()
-            if mon.state == "enabled" and now >= next_mode:
-                next_mode = now + MODE_POLL_SEC
-                ev = mon.on_mode(sdk.get_trajectory_torque_mode(), now)
-                if ev is not None:
-                    # Before switching, so the status flags still show the drop.
-                    ev.firmware = [line.split("; every entry is compared")[0]
-                                   for line in fw.snapshot(sdk)]
+            try:
+                # Joint reads on every pass, or only every read_every-th pass
+                # while in torque mode (out of it, always: settling needs them).
+                do_read = mon.state != "enabled" or loop_i % read_every == 0
+                loop_i += 1
+                eff = None
+                if stream == "zero" and mon.state == "enabled":
+                    sdk.send_angular_torque_command(zeros)
+                    if do_read:
+                        eff = sdk.get_angular_force()[:N_JOINTS]   # the bridge reads it every tick
+                if do_read or pos is None:
+                    pos, vel = read_joints(sdk)
+                    mon.on_joints(pos, vel, now)
+                    if mon.state == "enabled":
+                        history.append((now, pos, vel, eff))
+                        while history and now - history[0][0] > HISTORY_SEC:
+                            history.popleft()
+                if "gravity" in extras and now >= next_grav:
+                    # A fixed 10 Hz schedule, like the bridge's tick count (no slip).
+                    next_grav = max(next_grav + GRAVITY_POLL_SEC, now)
+                    sdk.get_angular_torque_gravity_estimation()
+                if now >= next_temps:
+                    next_temps = now + TEMPS_POLL_SEC
+                    mon.on_temps(sdk.get_sensors_info()["actuator_temp_c"])
+                    if "current" in extras:
+                        sdk.get_angular_current()
+                if mon.state == "enabled" and now >= next_mode:
+                    next_mode = now + MODE_POLL_SEC
+                    ev = mon.on_mode(sdk.get_trajectory_torque_mode(), now)
+                    if ev is not None:
+                        # Before switching, so the status flags still show the drop.
+                        ev.firmware = [line.split("; every entry is compared")[0]
+                                       for line in fw.snapshot(sdk)]
+                        sdk.switch_trajectory_torque(False)
+                        say(f"  {ev.kind.upper()} after {ev.t_enabled_sec:.2f} s "
+                            f"(torque-on total {mon.torque_on_sec:.1f} s, "
+                            f"{sum(e.kind == DROP for e in mon.events)} drop(s)); "
+                            f"pose {ev.pose_deg}; temps {ev.temps_c}")
+                        for line in ev.firmware:
+                            say(f"    {line}")
+                        ev.lead_up = lead_up_summary(list(history), now)
+                        for k, v in ev.lead_up.items():
+                            say(f"    {k}: {v}")
+                action = mon.tick(now)
+                if action == "enable":
+                    if "mismatch" in extras:
+                        for _ in range(MISMATCH_SAMPLES):
+                            sdk.get_angular_force()
+                            sdk.get_angular_torque_gravity_estimation()
+                    ok = (switch_and_confirm(sdk, N_JOINTS, CONFIRM_SEC, sleep=sleep,
+                                             clock=clock).ok
+                          if stream == "zero" else
+                          switch_quiet(sdk, CONFIRM_SEC, sleep=sleep, clock=clock))
+                    ev = mon.on_enable_result(ok, clock())
+                    if ev is not None:
+                        sdk.switch_trajectory_torque(False)
+                        say("  torque mode NOT reached after the switch")
+                    else:
+                        history.clear()
+                        say(f"  torque mode ON (enable {mon.enables})")
+                    next_mode = clock() + MODE_POLL_SEC
+                    next_report = clock() + report_every_sec
+                elif action == "disable":
                     sdk.switch_trajectory_torque(False)
-                    say(f"  {ev.kind.upper()} after {ev.t_enabled_sec:.2f} s "
-                        f"(torque-on total {mon.torque_on_sec:.1f} s, "
-                        f"{sum(e.kind == DROP for e in mon.events)} drop(s)); "
-                        f"pose {ev.pose_deg}; temps {ev.temps_c}")
-                    for line in ev.firmware:
-                        say(f"    {line}")
-                    ev.lead_up = lead_up_summary(list(history), now)
-                    for k, v in ev.lead_up.items():
+                    mon.on_disabled()
+                    say(f"  STOPPED: {mon.stop_reason}")
+                    for k, v in lead_up_summary(list(history), now).items():
                         say(f"    {k}: {v}")
-            action = mon.tick(now)
-            if action == "enable":
-                if "mismatch" in extras:
-                    for _ in range(MISMATCH_SAMPLES):
-                        sdk.get_angular_force()
-                        sdk.get_angular_torque_gravity_estimation()
-                ok = (switch_and_confirm(sdk, N_JOINTS, CONFIRM_SEC, sleep=sleep, clock=clock).ok
-                      if stream == "zero" else
-                      switch_quiet(sdk, CONFIRM_SEC, sleep=sleep, clock=clock))
-                ev = mon.on_enable_result(ok, clock())
-                if ev is not None:
-                    sdk.switch_trajectory_torque(False)
-                    say("  torque mode NOT reached after the switch")
-                else:
-                    history.clear()
-                    say(f"  torque mode ON (enable {mon.enables})")
-                next_mode = clock() + MODE_POLL_SEC
-                next_report = clock() + report_every_sec
-            elif action == "disable":
-                sdk.switch_trajectory_torque(False)
-                mon.on_disabled()
-                say(f"  STOPPED: {mon.stop_reason}")
-                for k, v in lead_up_summary(list(history), now).items():
-                    say(f"    {k}: {v}")
-            elif action == "stop":
-                break
+                elif action == "stop":
+                    break
+                sdk_errors_in_a_row = 0
+            except KinovaSdkError as exc:
+                # Like the bridge: tolerate a few in a row (it disconnects at
+                # sdk_error_disconnect_count = 5), but log every one -- Kinova
+                # asked about the API's return values.
+                sdk_errors_in_a_row += 1
+                mon.sdk_errors.append({"t_torque_on_sec": round(mon.torque_on(now), 2),
+                                       "state": mon.state, "error": str(exc)})
+                say(f"  SDK ERROR ({sdk_errors_in_a_row} in a row, {len(mon.sdk_errors)} "
+                    f"total) at {mon.torque_on(now):.2f} s torque-on: {exc}")
+                if sdk_errors_in_a_row >= MAX_SDK_ERRORS_IN_A_ROW:
+                    mon._stop(f"{sdk_errors_in_a_row} SDK errors in a row, last: {exc}", now)
+                    break
             if mon.state == "enabled" and now >= next_report:
                 next_report = now + report_every_sec
                 say(f"  ... {mon.torque_on(now):.0f} s torque-on, "
@@ -497,6 +517,8 @@ def write_log(path: str, label: str, mon: HoldMonitor, extra: dict) -> None:
             w.writerow([stamp, label, "drop", e.t_enabled_sec, e.kind,
                         {"pose_deg": e.pose_deg, "temps_c": e.temps_c,
                          "firmware": e.firmware, "lead_up": e.lead_up}])
+        for e in mon.sdk_errors:
+            w.writerow([stamp, label, "sdk_error", e["t_torque_on_sec"], e["state"], e["error"]])
         w.writerow([stamp, label, "summary", mon.summary()["torque_on_sec"], "",
                     {**mon.summary(), **extra}])
 
@@ -609,7 +631,8 @@ def main() -> None:
     loop = stats.as_dict() if stats else {}
     print(f"\n[{label}] {s['torque_on_sec']} s torque-on: {s['drops']} drop(s) "
           f"({s['drops_per_min']}/min, mean {s['mean_sec_to_drop']} s to drop), "
-          f"{s['rejected']} refused at enable. Stopped: {s['stop_reason']}.")
+          f"{s['rejected']} refused at enable, {s['sdk_errors']} SDK error(s). "
+          f"Stopped: {s['stop_reason']}.")
     print(f"  actuator temps (C) at start {s['temps_start_c']}, at end {s['temps_end_c']}")
     print(f"  loop in torque mode: {loop.get('loop_hz')} Hz, longest gap "
           f"{loop.get('max_period_ms')} ms, {loop.get('late_ticks')} late tick(s)")

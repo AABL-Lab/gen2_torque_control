@@ -226,14 +226,58 @@ def test_hold_stops_when_firmware_refuses_the_switch():
     assert sdk.torque_mode == 0
 
 
-def test_hold_back_to_position_mode_on_sdk_error():
+def test_persistent_sdk_errors_stop_cleanly_in_position_mode():
     clock = Clock()
     sdk = DroppingSdk(clock, [])
-    sdk.fail.add("get_sensors_info")
+    sdk.fail.add("get_angular_position")      # every pass
     mon = aht.HoldMonitor(60)
-    with pytest.raises(Exception):
-        aht.run_hold(sdk, mon, "zero", sleep=clock.sleep, clock=clock, say=lambda s: None)
+    out = []
+    aht.run_hold(sdk, mon, "zero", sleep=clock.sleep, clock=clock, say=out.append)
+    assert "5 SDK errors in a row" in mon.stop_reason
+    assert len(mon.sdk_errors) == 5
     assert sdk.calls[-1] == "switch_trajectory_torque(False)"
+
+
+def test_errors_with_good_passes_between_never_stop_the_hold():
+    clock = Clock()
+    sdk = DroppingSdk(clock, [])
+    sdk.fail.add("get_sensors_info")          # once a second only
+    mon = aht.HoldMonitor(20)
+    aht.run_hold(sdk, mon, "zero", sleep=clock.sleep, clock=clock, say=lambda s: None)
+    assert "20 s of torque-on time reached" in mon.stop_reason
+    assert len(mon.sdk_errors) >= 20
+
+
+class GlitchySdk(DroppingSdk):
+    """GetAngularForce fails once, at the given time (error 1015, as on 2026-12-09)."""
+
+    def __init__(self, clock, glitch_at):
+        super().__init__(clock, [])
+        self.glitch_at = glitch_at
+
+    def get_angular_force(self):
+        if self.glitch_at is not None and self.clock() >= self.glitch_at:
+            self.glitch_at = None
+            from gen2_torque_control.kinova_sdk import KinovaSdkError
+            raise KinovaSdkError("GetAngularForce", 1015)
+        return super().get_angular_force()
+
+
+def test_single_sdk_error_is_logged_and_the_hold_continues(tmp_path):
+    clock = Clock()
+    sdk = GlitchySdk(clock, 5.0)
+    mon = aht.HoldMonitor(30.0)
+    out = []
+    aht.run_hold(sdk, mon, "zero", sleep=clock.sleep, clock=clock, say=out.append)
+    s = mon.summary()
+    assert s["sdk_errors"] == 1 and s["drops"] == 0
+    assert s["torque_on_sec"] == pytest.approx(30.0, abs=0.1)
+    assert "1015" in mon.sdk_errors[0]["error"]
+    assert mon.sdk_errors[0]["state"] == "enabled"
+    assert any(line.startswith("  SDK ERROR (1 in a row, 1 total)") for line in out)
+    path = tmp_path / "d.csv"
+    aht.write_log(str(path), "x", mon, {})
+    assert ",x,sdk_error," in path.read_text()
 
 
 def test_log_rows(tmp_path):
