@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from collections import deque
 import os
 import sys
 import time
@@ -109,6 +110,37 @@ class LoopStats:
                 "late_ticks": self.late}
 
 
+HISTORY_SEC = 3.0                         # joint samples kept for lead_up_summary
+LOOKBACK_SEC = (2.0, 1.0, 0.5)
+
+
+def _signed_diff(a: float, b: float) -> float:
+    return (a - b + 180.0) % 360.0 - 180.0
+
+
+def lead_up_summary(samples, t_drop: float) -> dict:
+    """What the arm did before a drop, from (t, pos_deg, vel_deg_s, torque_nm
+    or None) samples: the pose at each LOOKBACK_SEC before the drop and at it,
+    each joint's drift over the window, the fastest each joint moved, and the
+    torque sensors at the start and end of the window."""
+    if not samples:
+        return {}
+    last = samples[-1]
+    start = samples[0]
+    out = {"window_sec": round(t_drop - start[0], 2)}
+    for back in LOOKBACK_SEC:
+        at = min(samples, key=lambda s: abs(s[0] - (t_drop - back)))
+        out[f"pose_{back:g}s_before"] = [round(p, 1) for p in at[1]]
+    out["pose_at_drop"] = [round(p, 1) for p in last[1]]
+    out["drift_deg"] = [round(_signed_diff(b, a), 1) for a, b in zip(start[1], last[1])]
+    out["max_speed_deg_s"] = [round(max(abs(s[2][j]) for s in samples), 1)
+                              for j in range(len(last[2]))]
+    if start[3] is not None and last[3] is not None:
+        out["torque_start_nm"] = [round(t, 2) for t in start[3]]
+        out["torque_at_drop_nm"] = [round(t, 2) for t in last[3]]
+    return out
+
+
 DROP = "firmware"       # left torque mode while running
 REJECT = "rejected"     # left torque mode within reject_sec of enabling
 NO_SWITCH = "no_switch"  # never reached torque mode after the switch
@@ -126,6 +158,7 @@ class Event:
     pose_deg: list
     temps_c: Optional[list] = None
     firmware: list = field(default_factory=list)   # FirmwareMonitor.snapshot lines
+    lead_up: dict = field(default_factory=dict)     # lead_up_summary: the seconds before
 
 
 @dataclass
@@ -326,6 +359,8 @@ def run_hold(sdk, mon: HoldMonitor, stream: str,
     fw = FirmwareMonitor()
     for line in fw.baseline(sdk):
         say(f"  {line}")
+    say(f"  status at start {fw.status}")
+    history: deque = deque()
     tick = TICK_SEC[stream]
     next_mode = next_temps = next_report = next_grav = next_tick = clock()
     last_start = None
@@ -337,8 +372,14 @@ def run_hold(sdk, mon: HoldMonitor, stream: str,
             last_start = now if mon.state == "enabled" else None
             if stream == "zero" and mon.state == "enabled":
                 sdk.send_angular_torque_command(zeros)
-                sdk.get_angular_force()           # the bridge reads it every tick
+                eff = sdk.get_angular_force()[:N_JOINTS]   # the bridge reads it every tick
+            else:
+                eff = None
             pos, vel = read_joints(sdk)
+            if mon.state == "enabled":
+                history.append((now, pos, vel, eff))
+                while history and now - history[0][0] > HISTORY_SEC:
+                    history.popleft()
             mon.on_joints(pos, vel, now)
             if "gravity" in extras and now >= next_grav:
                 # A fixed 10 Hz schedule, like the bridge's tick count (no slip).
@@ -363,6 +404,9 @@ def run_hold(sdk, mon: HoldMonitor, stream: str,
                         f"pose {ev.pose_deg}; temps {ev.temps_c}")
                     for line in ev.firmware:
                         say(f"    {line}")
+                    ev.lead_up = lead_up_summary(list(history), now)
+                    for k, v in ev.lead_up.items():
+                        say(f"    {k}: {v}")
             action = mon.tick(now)
             if action == "enable":
                 if "mismatch" in extras:
@@ -377,6 +421,7 @@ def run_hold(sdk, mon: HoldMonitor, stream: str,
                     sdk.switch_trajectory_torque(False)
                     say("  torque mode NOT reached after the switch")
                 else:
+                    history.clear()
                     say(f"  torque mode ON (enable {mon.enables})")
                 next_mode = clock() + MODE_POLL_SEC
                 next_report = clock() + report_every_sec
@@ -417,7 +462,7 @@ def write_log(path: str, label: str, mon: HoldMonitor, extra: dict) -> None:
         for e in mon.events:
             w.writerow([stamp, label, "drop", e.t_enabled_sec, e.kind,
                         {"pose_deg": e.pose_deg, "temps_c": e.temps_c,
-                         "firmware": e.firmware}])
+                         "firmware": e.firmware, "lead_up": e.lead_up}])
         w.writerow([stamp, label, "summary", mon.summary()["torque_on_sec"], "",
                     {**mon.summary(), **extra}])
 

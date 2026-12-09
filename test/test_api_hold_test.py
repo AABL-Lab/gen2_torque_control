@@ -315,3 +315,37 @@ def test_fixed_timing_reports_when_it_cannot_keep_up():
 def test_unknown_timing_rejected():
     with pytest.raises(ValueError):
         aht.run_hold(FakeSdk(), aht.HoldMonitor(1), "zero", timing="bogus")
+
+
+def test_lead_up_summary_shows_slow_drift_before_a_drop():
+    # Joint 7 creeps 13 deg over 3 s at about 4.3 deg/s, then the drop.
+    samples = []
+    for i in range(301):
+        t = 10.0 + i * 0.01
+        pos = list(POSE)
+        pos[6] = (POSE[6] + 13.0 * i / 300) % 360.0
+        vel = [0.0] * 6 + [4.33]
+        samples.append((t, pos, vel, [0.1] * 7))
+    out = aht.lead_up_summary(samples, 13.0)
+    assert out["window_sec"] == 3.0
+    assert out["drift_deg"][6] == pytest.approx(13.0, abs=0.1)
+    assert out["drift_deg"][:6] == [0.0] * 6
+    assert out["max_speed_deg_s"][6] == 4.3
+    assert out["pose_2s_before"][6] == pytest.approx(POSE[6] + 13.0 / 3, abs=0.1)
+    assert out["torque_at_drop_nm"] == [0.1] * 7
+
+
+def test_lead_up_drift_across_the_360_wrap():
+    samples = [(0.0, [359.0] * 7, [0.0] * 7, None), (1.0, [1.0] * 7, [0.0] * 7, None)]
+    out = aht.lead_up_summary(samples, 1.0)
+    assert out["drift_deg"] == [2.0] * 7
+    assert "torque_at_drop_nm" not in out
+
+
+def test_drop_event_carries_lead_up_and_start_status():
+    sdk, mon, out = _run("zero", drop_at=[10.0])
+    ev = mon.events[0]
+    assert ev.lead_up["window_sec"] == pytest.approx(3.0, abs=0.05)
+    assert ev.lead_up["drift_deg"] == [0.0] * 7
+    assert any(line.startswith("  status at start") for line in out)
+    assert any("drift_deg" in line for line in out)
