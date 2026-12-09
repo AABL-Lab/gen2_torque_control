@@ -249,6 +249,21 @@ class HoldMonitor:
             return 0.0
         return max(angle_diff(a, b) for a, b in zip(self.pose, self.start_pose))
 
+    def _moved(self) -> str:
+        """Which joints moved since the start, largest first, signed."""
+        if self.pose is None or self.start_pose is None:
+            return ""
+        d = [(j, (b - a + 180.0) % 360.0 - 180.0)
+             for j, (a, b) in enumerate(zip(self.start_pose, self.pose))]
+        d = sorted((x for x in d if abs(x[1]) >= 0.5), key=lambda x: -abs(x[1]))
+        return "; ".join(f"joint {j + 1} {v:+.1f}" for j, v in d) or "no joint over 0.5"
+
+    def _fastest(self) -> str:
+        if not self.vel:
+            return ""
+        j = max(range(len(self.vel)), key=lambda i: abs(self.vel[i]))
+        return f"joint {j + 1} at {self.vel[j]:+.1f} deg/s"
+
     def _stop(self, why, now=None):
         self.stop_reason = why
         if self.state == "enabled":
@@ -274,9 +289,11 @@ class HoldMonitor:
             return "enable"
         if self.state == "enabled":
             if self.vel and max(abs(v) for v in self.vel) > self.max_vel_deg_s:
-                return self._stop(f"a joint moved faster than {self.max_vel_deg_s} deg/s", now)
+                return self._stop(f"a joint moved faster than {self.max_vel_deg_s} deg/s "
+                                  f"({self._fastest()})", now)
             if self._stray() > self.stray_deg:
-                return self._stop(f"the arm strayed {self._stray():.1f} deg from the start pose",
+                return self._stop(f"the arm strayed {self._stray():.1f} deg from the start pose "
+                                  f"({self._moved()})",
                                   now)
             if self.torque_on(now) >= self.duration_sec:
                 return self._stop(f"{self.duration_sec:.0f} s of torque-on time reached", now)
@@ -291,7 +308,7 @@ class HoldMonitor:
                 return self._stop(f"{self.max_reenables} re-enables reached")
             if self._stray() > self.pose_tol_deg:
                 return self._stop(f"after a drop the arm is {self._stray():.1f} deg from the "
-                                  "start pose -- not re-enabling")
+                                  f"start pose ({self._moved()}) -- not re-enabling")
             if (self.still_since is not None
                     and now - max(self.still_since, self.settling_since) >= self.settle_sec):
                 return "enable"
@@ -442,6 +459,9 @@ def run_hold(sdk, mon: HoldMonitor, stream: str,
             elif action == "disable":
                 sdk.switch_trajectory_torque(False)
                 mon.on_disabled()
+                say(f"  STOPPED: {mon.stop_reason}")
+                for k, v in lead_up_summary(list(history), now).items():
+                    say(f"    {k}: {v}")
             elif action == "stop":
                 break
             if mon.state == "enabled" and now >= next_report:

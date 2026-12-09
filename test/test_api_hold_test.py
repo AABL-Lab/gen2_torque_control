@@ -398,3 +398,40 @@ def test_safety_checks_still_run_with_sparse_reads():
 def test_read_every_out_of_range_rejected():
     with pytest.raises(ValueError):
         aht.run_hold(FakeSdk(), aht.HoldMonitor(1), "zero", read_every=11)
+
+
+def test_stray_stop_names_the_joint_and_direction():
+    mon = aht.HoldMonitor(600, stray_deg=5.0)
+    _enabled(mon)
+    moved = list(POSE)
+    moved[1] -= 5.2
+    moved[6] += 0.7
+    mon.on_joints(moved, STILL, 1.4)
+    assert mon.tick(1.4) == "disable"
+    assert "(joint 2 -5.2; joint 7 +0.7)" in mon.stop_reason
+
+
+def test_speed_stop_names_the_joint():
+    mon = aht.HoldMonitor(600)
+    _enabled(mon)
+    mon.on_joints(POSE, [0, 0, 0, -25.0, 0, 0, 0], 2.0)
+    mon.tick(2.0)
+    assert "joint 4 at -25.0 deg/s" in mon.stop_reason
+
+
+def test_safety_stop_prints_the_lead_up():
+    clock = Clock()
+    sdk = SlowSdk(clock, 0.0)
+    mon = aht.HoldMonitor(30.0, stray_deg=5.0)
+    orig = sdk.get_angular_position
+
+    def sagging():
+        p = orig()
+        p[1] -= 4.0 * clock()        # joint 2 sags at 4 deg/s
+        return p
+    sdk.get_angular_position = sagging
+    out = []
+    aht.run_hold(sdk, mon, "zero", sleep=clock.sleep, clock=clock, say=out.append)
+    assert any(line.startswith("  STOPPED: the arm strayed") and "joint 2 -" in line
+               for line in out)
+    assert any("drift_deg" in line for line in out)
