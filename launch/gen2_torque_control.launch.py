@@ -61,10 +61,11 @@ def generate_launch_description():
                         "Empty: this package's installed copy "
                         "(see kinova_sdk.candidate_lib_dirs)."),
         DeclareLaunchArgument(
-            "control_rate_hz", default_value="100.0",
-            description="Torque command and feedback rate, Hz. On arm -0 the firmware drops "
-                        "out of torque mode at random with commands at 100 Hz, and not at "
-                        "50 Hz (tools/api_hold_test.py, 2026-12-09; see README)."),
+            "control_rate_hz", default_value="50.0",
+            description="Torque command and feedback rate, Hz. 50: on arm -0 the firmware "
+                        "drops out of torque mode at random with commands at 100 Hz, and not "
+                        "at 50 Hz (tools/api_hold_test.py, 2026-12-09; see README). The "
+                        "*_every tick counts assume 50 Hz."),
         DeclareLaunchArgument(
             "gravity_payload", default_value="[0.56, 0.0, 0.0, -0.159]",
             description="Firmware gravity payload [mass_kg, com_x, com_y, com_z]. Default: "

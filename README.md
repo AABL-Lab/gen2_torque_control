@@ -10,7 +10,7 @@ ROS 2 joint-torque bridge for the Kinova Gen2 JACO (`j2s7s300`, USB)
   - The launch file also puts that directory on `LD_LIBRARY_PATH`, which the SDK needs from process start.
   - A bare `ros2 run` doesn't, and the node warns if it's missing.
 - **Low-level torque mode only**: `SwitchTrajectoryTorque(TORQUE)` +
-  `SendAngularTorqueCommand` at 100 Hz. This is different from `StartForceControl`, which is an
+  `SendAngularTorqueCommand` at 50 Hz (`control_rate_hz`; 100 Hz makes arm -0's firmware drop out of torque mode, see "API-only hold test"). This is different from `StartForceControl`, which is an
   admittance controller wrapped around the position controller, and is not implemented here.
 - **Gravity compensation is done by the arm's firmware.** A zero command
   holds the arm. To use with springcontroller, run with `add_gravity_compensation:=false`.
@@ -23,7 +23,7 @@ ROS 2 joint-torque bridge for the Kinova Gen2 JACO (`j2s7s300`, USB)
 | Name | Type | Notes |
 |---|---|---|
 | `gen2/joint_torque_command` (sub) | `Float64MultiArray` [7], N·m | added on top of firmware gravity comp |
-| `joint_states` → `/gen2/joint_states_lowlevel` | `JointState`, 100 Hz | `j2s7s300_joint_1..7`, rad (not wrapped), rad/s, N·m |
+| `joint_states` → `/gen2/joint_states_lowlevel` | `JointState`, 50 Hz (`control_rate_hz`) | `j2s7s300_joint_1..7`, rad (not wrapped), rad/s, N·m |
 | `gen2_torque_control/status` | `String` | `ENABLED` / `DISABLED` |
 | `gen2_torque_control/enable` | `SetBool` | |
 | `gen2_torque_control/move_to_joint_angles` (sub) | `Float64MultiArray` [7], rad | only while disabled |
@@ -32,7 +32,7 @@ ROS 2 joint-torque bridge for the Kinova Gen2 JACO (`j2s7s300`, USB)
 | `gen2_torque_control/clear_faults` | `Trigger` | restarts the SDK control API (Gen2 has no fault-clear call) |
 | `gen2_torque_control/zero_torque_sensors` | `Trigger` | candle pose only (joints 1–6 at π ± 0.09 rad; joint 7 is vertical there, so it isn't checked), and only once the arm has been still for 1 s: velocities < 0.3°/s, joints 1–6 within 0.1°, joint torques varying < 0.3 N·m. Catches zeroing while the arm still rings after a move, or while a loose base is still rocking. It doesn't catch a base that has settled at a tilt. |
 | `gen2_torque_control/firmware_gravity_torque` | `JointState` (effort) | firmware's own gravity-torque estimate, 10 Hz |
-| `gen2_torque_control/diagnostics` | `String` (JSON) | 1 Hz: actuator temperatures (°C), motor currents (A), base voltage/current, `enabled`. The latest temperatures are also quoted in the bridge's firmware drop-out message. `diagnostics_every` (default 100 ticks); 0 turns it off. |
+| `gen2_torque_control/diagnostics` | `String` (JSON) | 1 Hz: actuator temperatures (°C), motor currents (A), base voltage/current, `enabled`. The latest temperatures are also quoted in the bridge's firmware drop-out message. `diagnostics_every` (default 50 ticks at 50 Hz); 0 turns it off. |
 | `gen2_torque_control/gripper_command` | `SetBool` | true = close, false = open; returns once the move starts. Refused until activated |
 | `gen2_torque_control/gripper_activate` | `Trigger` | starts activation in the background -- **the jaws sweep fully open and closed** |
 | `gen2_torque_control/gripper_status` | `String` (JSON) | every `gripper_poll_sec` (0.5 s): `connected`, `activated`, `activating`, `object`, `position` (0 open..255 closed), `fault`, `error` |
@@ -419,7 +419,7 @@ python3 tools/api_hold_test.py --stream zero --duration 600
 - `--extra gravity,current,mismatch` (or `all`) adds the SDK reads the bridge makes that the plain hold doesn't: `GetAngularTorqueGravityEstimation` at 10 Hz, `GetAngularCurrent` at 1 Hz, and the 5-sample enable check before each switch. On 2026-12-07 at one pose, `none` and `zero` gave 0 drops in 10 minutes each, while the bridge (bare: no corrections, no gripper) dropped at about 3 per minute. These extras are the remaining differences.
 - Even with `--extra all`, 205 s gave 0 drops. But every run up to then slept a full tick *after* each pass, so the loop ran below 100 Hz by however long the SDK calls took. `--timing fixed` (now the default) keeps a true 100 Hz schedule like the bridge's. `--timing after-work` reproduces the old runs. Progress lines and the summary report the loop rate in torque mode, the longest gap and the late ticks.
 - **2026-12-09, cold arm, same pose:** `--timing fixed` (99.8 Hz) dropped at 47 s; `--timing after-work` (which turned out to run at 54.3 Hz) had 0 drops in 300 s. The loop rate is the trigger, not ROS. One pass (send plus 3 reads) takes about 8.4 ms, so at 100 Hz the USB link is about 85% busy. `--rate-hz` and `--read-every N` (read joints only every Nth pass, commands still every pass) split command rate from USB load.
-- **Result (2026-12-09, same pose, no ROS):** 100 Hz dropped at 47 s, and dropped at 84 s even with reads cut to every 5th pass. A steady 50 Hz gave 0 drops in 300 s, as did the uneven 54 Hz loop. **The firmware drops out with torque commands at 100 Hz, not at 50 Hz.** The lead-up of the 84 s drop shows the arm completely still for 3 s, so drift is not a precursor. The bridge's rate is the launch argument `control_rate_hz` (default 100). springcontroller's stability model keeps 60/5 to 150/10 stable at 50 Hz, but 200/10 becomes unstable.
+- **Result (2026-12-09, same pose, no ROS):** 100 Hz dropped at 47 s, and dropped at 84 s even with reads cut to every 5th pass. A steady 50 Hz gave 0 drops in 300 s, as did the uneven 54 Hz loop. **The firmware drops out with torque commands at 100 Hz, not at 50 Hz.** The lead-up of the 84 s drop shows the arm completely still for 3 s, so drift is not a precursor. The bridge's rate is the launch argument `control_rate_hz`, now 50 by default. springcontroller's stability model keeps 60/5 to 150/10 stable at 50 Hz, but 200/10 becomes unstable.
 - **Confirmed through the bridge (2026-12-09):** `control_rate_hz:=50.0` with its defaults (gripper on, both corrections on) gave 0 drops in 300 s of `dropout_test.py`. At 100 Hz the same pose dropped within 20 s, and at about 3.4 per minute with the gripper and corrections off.
 - At each drop it also records the lead-up from the last 3 s of joint samples: the pose 2, 1 and 0.5 s before, each joint's drift and top speed, and the torque sensors (in `zero`). It prints the firmware status at the start, to compare with the status at the drop. On 2026-12-09 the first drop with no ROS (true 100 Hz zeros, cold arm) came 47 s in, after joint 7 had drifted 13° and joint 2 about 6° with no fast motion.
 - At each drop it prints, and appends to `dropouts.csv`, the joint angles, temperatures and the firmware's status flags, read before switching back to position mode. The labels are `api_none` and `api_zero`.

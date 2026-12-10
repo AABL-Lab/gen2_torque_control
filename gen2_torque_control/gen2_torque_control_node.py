@@ -7,7 +7,7 @@ Kinova's USB SDK directly (kinova-ros's ROS 1 driver is not used). Same
 interface shape as gen3_torque_control, under a gen2_torque_control/ prefix:
 
   gen2/joint_torque_command               ← Float64MultiArray [N·m × 7]
-  joint_states                            → JointState (pos rad / vel rad/s / eff N·m), 100 Hz
+  joint_states                            → JointState (pos rad / vel rad/s / eff N·m), control_rate_hz (50 Hz)
   gen2_torque_control/status              → String "ENABLED" / "DISABLED"
   gen2_torque_control/enable              ← std_srvs/SetBool
   gen2_torque_control/move_to_joint_angles ← Float64MultiArray [rad × 7]
@@ -236,7 +236,7 @@ class Gen2TorqueControlNode(Node):
         self.create_timer(0.5, self._status_heartbeat)
 
         # Ctrl-C invalidates the rclpy context before destroy_node() runs;
-        # stop the 100 Hz loop at that moment rather than letting its next
+        # stop the control loop at that moment rather than letting its next
         # publish fail. destroy_node() still does the full shutdown
         # (position mode, CloseAPI).
         self.context.on_shutdown(self._controller.request_stop)

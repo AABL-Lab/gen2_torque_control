@@ -9,7 +9,7 @@ def safe_publish(publisher: Any, msg: Any, context_ok: Callable[[], bool]) -> bo
     """Publish from a non-executor thread without dying on shutdown.
 
     On Ctrl-C rclpy invalidates its context straight away, while the
-    controller's 100 Hz thread may still be mid-tick; publishing then raises
+    controller's control thread may still be mid-tick; publishing then raises
     (RCLError: "publisher's context is invalid"). Skip quietly once the
     context is gone; any error while it's still valid is a real one and is
     re-raised. Returns whether the message was published.

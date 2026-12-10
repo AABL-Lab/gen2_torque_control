@@ -78,8 +78,9 @@ def _zero_at_candle(ctrl, sdk):
     ctrl.step()
     now = _t.perf_counter()
     ctrl._recent.clear()
-    for k in range(120):
-        ctrl._recent.append((now - 1.2 + k * 0.01, [180.0] * 7, [0.0] * 7, [0.0] * 7))
+    rate = ctrl._cfg.control_rate_hz       # one sample per control tick
+    for k in range(int(1.2 * rate)):
+        ctrl._recent.append((now - 1.2 + k / rate, [180.0] * 7, [0.0] * 7, [0.0] * 7))
     return ctrl.zero_torque_sensors()
 
 

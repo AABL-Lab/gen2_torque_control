@@ -1,7 +1,7 @@
 """
 controller.py
 ─────────────
-ROS-free core of the Gen2 torque bridge: the mode state machine, the 100 Hz
+ROS-free core of the Gen2 torque bridge: the mode state machine, the 50 Hz
 control loop, the command watchdog, SDK-error debounce/reconnect, and the
 high-level joint move. gen2_torque_control_node.py is a thin ROS shell
 around this; tests drive it with a fake SDK (see test/fake_sdk.py).
@@ -87,9 +87,9 @@ def candle_pose_violations(pos_deg, joints=CANDLE_CHECK_JOINTS) -> list[int]:
 
 
 # A joint whose position, velocity and effort all read exactly 0.0 for this
-# many consecutive ticks (0.2 s at 100 Hz) isn't being reported by the SDK --
+# many consecutive ticks (0.2 s at 50 Hz) isn't being reported by the SDK --
 # a real encoder/torque sensor is never that exact.
-SILENT_JOINT_TICKS = 20
+SILENT_JOINT_TICKS = 10
 
 # zero_torque_sensors also requires the arm to have settled: over the last
 # SETTLE_SEC, every joint velocity under SETTLE_MAX_VEL_DEG_S, and joints 1-6
@@ -198,7 +198,12 @@ class ControllerConfig:
     n_joints: int = 7
     torque_limit_nm: list[float] = field(
         default_factory=lambda: [40.0, 80.0, 40.0, 40.0, 20.0, 20.0, 20.0])
-    control_rate_hz: float = 100.0
+    # 50, not 100: on arm -0 (firmware 0x60205) the firmware drops out of
+    # torque mode at random with commands at a steady 100 Hz, and not at 50 Hz
+    # -- the bridge at 50 Hz held 300 s with no drop where 100 Hz dropped
+    # within 20 s (2026-12-09; README "API-only hold test"). The *_every tick
+    # counts below are set for 50 Hz.
+    control_rate_hz: float = 50.0
     cmd_timeout_sec: float = 0.2
     cmd_stale_warn_sec: float = 0.05
     sdk_error_disconnect_count: int = 5
@@ -238,25 +243,25 @@ class ControllerConfig:
     # generic mode doesn't report joint 7. Their torque is still commanded.
     ignore_silent_joints: list[int] = field(default_factory=list)
     # Every Nth control tick: check the firmware is still in torque mode /
-    # read the firmware's gravity-torque estimate.
-    mode_check_every: int = 10
-    gravity_estimate_every: int = 10
-    # Every Nth control tick (100 = 1 s), while torque mode is off: log new
+    # read the firmware's gravity-torque estimate (5 = 10 Hz at 50 Hz).
+    mode_check_every: int = 5
+    gravity_estimate_every: int = 5
+    # Every Nth control tick (50 = 1 s), while torque mode is off: log new
     # entries in the arm's own error log and changes in its QuickStatus
     # flags. Not in torque mode: each read takes ~10 ms on arm -0, so a poll
     # stretched that tick to ~22 ms; the drop-out snapshot and the full-log
     # comparison after it cover torque mode. 0: off.
-    firmware_check_every: int = 100
+    firmware_check_every: int = 50
     # Read the whole firmware error log at connect and compare it 2 s after
     # each drop-out. Off by default: on arm -0 every entry is an
     # errorLogger_END marker and ~140 of 250 change within minutes regardless
     # (2026-12-01), and the 250 reads (~2.5 s) slowed the control loop to a
     # 40 ms tick just after an automatic re-enable.
     firmware_full_log: bool = False
-    # Every Nth tick (100: 1 Hz), read actuator temperatures, motor currents
+    # Every Nth tick (50: 1 Hz), read actuator temperatures, motor currents
     # and base voltage/current for the diagnostics topic and drop-out
     # messages. 0: off.
-    diagnostics_every: int = 100
+    diagnostics_every: int = 50
     # See kinova_velocity_to_deg_s. 1.0: on arm -0 the SDK's velocity already
     # matches d(position)/dt (kinova-ros's x2 made it read double, which
     # doubled springcontroller's velocity damping).

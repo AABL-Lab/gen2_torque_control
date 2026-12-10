@@ -261,8 +261,9 @@ def settled_history(ctrl, pos, effort=None, vel=None, seconds=1.2):
     """Backfill the settle window as if the arm had sat at `pos` for `seconds`."""
     now = time.perf_counter()
     ctrl._recent.clear()
-    for k in range(int(seconds * 100)):
-        ctrl._recent.append((now - seconds + k * 0.01, list(pos),
+    rate = ctrl._cfg.control_rate_hz       # one sample per control tick
+    for k in range(int(seconds * rate)):
+        ctrl._recent.append((now - seconds + k / rate, list(pos),
                              list(vel or [0.0] * 7), list(effort or [0.0] * 7)))
 
 
