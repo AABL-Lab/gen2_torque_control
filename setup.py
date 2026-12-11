@@ -29,7 +29,7 @@ setup(
     maintainer='Kat Allen',
     maintainer_email='kat.allen@tufts.edu',
     description='ROS 2 joint-torque bridge for the Kinova Gen2 JACO',
-    license='TODO: License declaration',
+    license='MIT',
     extras_require={
         'test': [
             'pytest',
