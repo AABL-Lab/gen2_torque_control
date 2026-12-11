@@ -429,3 +429,10 @@ python3 -m pytest test/test_controller.py test/test_kinova_sdk_layout.py test/te
 
 These run against a fake SDK, with no arm and no ROS graph. The layout test
 compares the ctypes struct sizes against `sizeof()` from the real headers.
+
+## License and third-party material
+
+MIT, see [LICENSE](LICENSE).
+
+- `lib/x86_64-linux-gnu/*.so` are Kinova's prebuilt USB SDK libraries, redistributed under Kinova's license in [`lib/LICENSE.kinova`](lib/LICENSE.kinova).
+- `config/gen2_kinova_flat.urdf` was generated from `kinova_description` in Kinova's [`kinova-ros`](https://github.com/Kinovarobotics/kinova-ros) (BSD, Copyright (c) 2017 Kinova Robotics inc.); its license is in [`config/LICENSE.kinova-ros`](config/LICENSE.kinova-ros).
